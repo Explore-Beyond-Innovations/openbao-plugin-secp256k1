@@ -1,5 +1,5 @@
 # Builds and tests run in the pinned Go image (see Dockerfile) for reproducible results.
-GO_IMAGE ?= golang:1.26.10-alpine3.24@sha256:a2012b4a1d1f9f7e9f44e0d39b805a901e856b1dd80b4e6ee4338db547050308
+GO_IMAGE ?= golang:1.26.12-alpine3.24@sha256:331a6c8bb44067c328e5bf9b1dece056b1583432ece8f14fd160166c12fc98ef
 GOVULNCHECK ?= golang.org/x/vuln/cmd/govulncheck@v1.9.0
 RUN = docker run --rm --network none -v "$(CURDIR):/src" -w /src -e GOTOOLCHAIN=local -e GOFLAGS=-mod=vendor -e CGO_ENABLED=0 $(GO_IMAGE)
 # Updating dependencies needs the network and re-vendors: review the vendor/ diff.

@@ -2,7 +2,7 @@
 # Reproducible, offline build of the plugin binary: pinned toolchain, vendored modules
 # (checked against go.sum by `go mod vendor`), no network during the build, -trimpath and
 # an empty build id. The same commit gives the same sha256, which is what OpenBao registers.
-ARG GO_IMAGE=golang:1.26.10-alpine3.24@sha256:a2012b4a1d1f9f7e9f44e0d39b805a901e856b1dd80b4e6ee4338db547050308
+ARG GO_IMAGE=golang:1.26.12-alpine3.24@sha256:331a6c8bb44067c328e5bf9b1dece056b1583432ece8f14fd160166c12fc98ef
 ARG RUNTIME_IMAGE=alpine:3.24.2@sha256:294b683cb724975bec92580e1e685676bd4b50bda910ddb8c51d4cabeaec77e6
 
 FROM ${GO_IMAGE} AS build
