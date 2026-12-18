@@ -26,6 +26,11 @@ deltaDAO. Not backwards compatible with the upstream plugin.
   `openbao/api/v2` client; not on the key-handling or signing path.
 - `golang.org/x/net` v0.60.0 → v0.62.0 (CVE-2026-78661). The affected package is not
   vendored, so the binary was not exposed; bumped to keep dependency scanners clean.
+- `golang.org/x/net` v0.62.0 → v0.64.0 (CVE-2026-97044 / GO-2026-7051, IDNA processing;
+  CVE-2026-97047 / GO-2026-7052, `httputil` trailers). Trivy rates both HIGH for the binary.
+  x/net v0.64.0 raises `golang.org/x/crypto` to v0.60.0 (past GO-2026-5932, the unmaintained
+  `openpgp` package, which is not vendored), `golang.org/x/sys` to v0.50.0 and
+  `golang.org/x/text` to v0.44.0.
 
 **Fixed (upstream issues):**
 - An import with a malformed key logged the raw key input.

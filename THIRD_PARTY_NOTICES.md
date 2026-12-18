@@ -48,10 +48,10 @@ source is the module at the listed version (also in `vendor/`).
 | `github.com/pmezard/go-difflib` | v1.0.1-0.20181226105442-5d4384ee4fb2 | BSD-style |
 | `github.com/ryanuber/go-glob` | v1.0.0 | MIT |
 | `github.com/stretchr/testify` | v1.11.1 | MIT |
-| `golang.org/x/crypto` | v0.58.0 | BSD-style |
-| `golang.org/x/net` | v0.62.0 | BSD-style |
-| `golang.org/x/sys` | v0.49.0 | BSD-style |
-| `golang.org/x/text` | v0.43.0 | BSD-style |
+| `golang.org/x/crypto` | v0.60.0 | BSD-style |
+| `golang.org/x/net` | v0.64.0 | BSD-style |
+| `golang.org/x/sys` | v0.50.0 | BSD-style |
+| `golang.org/x/text` | v0.44.0 | BSD-style |
 | `golang.org/x/time` | v0.15.0 | BSD-style |
 | `google.golang.org/genproto/googleapis/rpc` | v0.0.0-20260526163538-3dc84a4a5aaa | Apache-2.0 |
 | `google.golang.org/grpc` | v1.83.2 | Apache-2.0 |
