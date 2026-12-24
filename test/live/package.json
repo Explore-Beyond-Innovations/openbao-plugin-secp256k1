@@ -1,0 +1,10 @@
+{
+  "name": "openbao-plugin-secp256k1-live",
+  "private": true,
+  "description": "Live checks: the built plugin in a real OpenBao, signing for Anvil through viem.",
+  "license": "Apache-2.0",
+  "engines": { "node": ">=20" },
+  "dependencies": {
+    "viem": "2.47.12"
+  }
+}
