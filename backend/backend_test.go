@@ -17,6 +17,7 @@ package backend
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -76,16 +77,18 @@ func storedPrivateKeys(t *testing.T, s logical.Storage) []string {
 }
 
 // noPrivateKey fails if a response or error holds any stored private key, under any field
-// name or encoding of the hex (lower or upper case).
+// name, as hex in either case or as base64.
 func noPrivateKey(t *testing.T, s logical.Storage, op logical.Operation, path string, resp *logical.Response, err error) {
 	t.Helper()
 	encoded, jsonErr := json.Marshal(resp)
 	if jsonErr != nil {
 		t.Fatal(jsonErr)
 	}
-	text := strings.ToLower(string(encoded) + fmt.Sprintf(" %+v %v", resp, err))
+	raw := string(encoded) + fmt.Sprintf(" %+v %v", resp, err)
+	text := strings.ToLower(raw)
 	for _, key := range storedPrivateKeys(t, s) {
-		if strings.Contains(text, key) {
+		keyBytes, _ := hex.DecodeString(key)
+		if strings.Contains(text, key) || strings.Contains(raw, base64.StdEncoding.EncodeToString(keyBytes)) {
 			t.Fatalf("%s %s: the response holds a private key", op, path)
 		}
 	}

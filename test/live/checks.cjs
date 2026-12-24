@@ -48,6 +48,9 @@ async function waitFor(what, fn, tries = 120) {
   throw new Error(`timed out waiting for ${what}`);
 }
 
+// A response must hold exactly these fields: an extra one could be a leaked key under any name.
+const onlyFields = (data, ...names) => JSON.stringify(Object.keys(data || {}).sort()) === JSON.stringify([...names].sort());
+
 const randomDigest = () => `0x${crypto.randomBytes(32).toString('hex')}`;
 
 (async () => {
@@ -77,11 +80,14 @@ const randomDigest = () => `0x${crypto.randomBytes(32).toString('hex')}`;
 
   // --- keys and a sign-only token ---------------------------------------------------
   const key = (await must('POST', `${MOUNT}/keys`, { token: root })).data;
+  ok(onlyFields(key, 'address'), 'creating a key returns the address and nothing else');
   const other = (await must('POST', `${MOUNT}/keys`, { token: root })).data;
   const addr = key.address;
   const read = (await must('GET', `${MOUNT}/keys/${addr}`, { token: root })).data;
   ok(v.getAddress(`0x${v.keccak256(`0x${read.publicKey}`).slice(-40)}`) === v.getAddress(addr), 'the address is derived from the public key');
-  ok(!JSON.stringify(read).toLowerCase().includes('private'), 'reading a key returns no private key');
+  ok(onlyFields(read, 'address', 'publicKey'), 'reading a key returns the address and public key and nothing else');
+  const listed = (await must('LIST', `${MOUNT}/keys`, { token: root })).data;
+  ok(onlyFields(listed, 'keys') && JSON.stringify([...listed.keys].sort()) === JSON.stringify([addr, other.address].sort()), 'listing returns the key addresses and nothing else');
 
   const policy = `path "${MOUNT}/keys/${addr}/sign" { capabilities = ["update"] }\npath "${MOUNT}/keys/${addr}" { capabilities = ["read"] }\n`;
   await must('PUT', 'sys/policies/acl/signer', { token: root, body: { policy } });
@@ -90,13 +96,14 @@ const randomDigest = () => `0x${crypto.randomBytes(32).toString('hex')}`;
   async function signDigest(digest, token = signer, address = addr) {
     const r = await bao('POST', `${MOUNT}/keys/${address}/sign`, { token, body: { digest } });
     if (r.status !== 200) throw Object.assign(new Error(`sign: ${r.status} ${r.text}`), { status: r.status });
+    if (!onlyFields(r.json.data, 'signature')) throw new Error(`sign returned unexpected fields: ${Object.keys(r.json.data)}`);
     const s = r.json.data.signature;
     const yParity = parseInt(s.slice(130), 16);
     return { r: `0x${s.slice(2, 66)}`, s: `0x${s.slice(66, 130)}`, yParity, v: 27n + BigInt(yParity) };
   }
   const statusOf = async (method, path, opts) => (await bao(method, path, opts)).status;
 
-  ok((await signDigest(randomDigest())).r.length === 66, 'the sign-only token signs with its key');
+  ok((await signDigest(randomDigest())).r.length === 66, 'the sign-only token signs with its key, and signing returns the signature and nothing else');
   ok((await statusOf('GET', `${MOUNT}/keys/${addr}`, { token: signer })) === 200, 'the sign-only token reads its key');
   const digest = randomDigest();
   ok((await statusOf('POST', `${MOUNT}/keys/${other.address}/sign`, { token: signer, body: { digest } })) === 403, 'sign-only token: another key is refused (403)');
@@ -108,17 +115,20 @@ const randomDigest = () => `0x${crypto.randomBytes(32).toString('hex')}`;
   // --- bad input --------------------------------------------------------------------
   const signPath = `${MOUNT}/keys/${addr}/sign`;
   const bad = [
-    ['an import attempt', 'POST', `${MOUNT}/keys`, { privateKey: '11'.repeat(32) }],
-    ['a 31-byte digest', 'POST', signPath, { digest: `0x${'ab'.repeat(31)}` }],
-    ['a 33-byte digest', 'POST', signPath, { digest: `0x${'ab'.repeat(33)}` }],
-    ['a digest without 0x', 'POST', signPath, { digest: 'ab'.repeat(32) }],
-    ['an extra field', 'POST', signPath, { digest, chainId: '1' }],
-    ['an upper-case address', 'POST', `${MOUNT}/keys/0x${addr.slice(2).toUpperCase()}/sign`, { digest }],
-    ['an unknown address', 'POST', `${MOUNT}/keys/0x${'0'.repeat(40)}/sign`, { digest }],
+    ['an import attempt', 'POST', `${MOUNT}/keys`, { privateKey: '11'.repeat(32) }, 'importing a key is not supported'],
+    ['a 31-byte digest', 'POST', signPath, { digest: `0x${'ab'.repeat(31)}` }, 'digest must be 32 bytes'],
+    ['a 33-byte digest', 'POST', signPath, { digest: `0x${'ab'.repeat(33)}` }, 'digest must be 32 bytes'],
+    ['a digest without 0x', 'POST', signPath, { digest: 'ab'.repeat(32) }, 'digest must be 32 bytes'],
+    ['an extra field', 'POST', signPath, { digest, chainId: '1' }, 'unexpected field'],
+    ['an upper-case address', 'POST', `${MOUNT}/keys/0x${addr.slice(2).toUpperCase()}/sign`, { digest }, 'address must be a lower-case'],
+    ['an unknown address', 'POST', `${MOUNT}/keys/0x${'0'.repeat(40)}/sign`, { digest }, 'key does not exist'],
   ];
-  for (const [what, method, path, body] of bad) {
-    ok((await statusOf(method, path, { token: root, body })) === 400, `${what} is refused (400)`);
+  // The reason is checked too: a row must not pass because of some other refusal.
+  for (const [what, method, path, body, reason] of bad) {
+    const r = await bao(method, path, { token: root, body });
+    ok(r.status === 400 && r.text.includes(reason), `${what} is refused (400, "${reason}")`);
   }
+  ok(!(await bao('POST', `${MOUNT}/keys`, { token: root, body: { privateKey: '11'.repeat(32) } })).text.includes('11'.repeat(32)), 'a refused import does not echo the key');
   for (const path of [`export/accounts/${addr}`, `export/${addr}`, `accounts/${addr}/sign`]) {
     ok((await statusOf('GET', `${MOUNT}/${path}`, { token: root })) === 404, `${path} does not exist (404)`);
   }
@@ -183,6 +193,21 @@ const randomDigest = () => `0x${crypto.randomBytes(32).toString('hex')}`;
   ok(audit.includes(`${MOUNT}/keys/${addr}/sign`), 'the audit log records signing by key path');
   ok(!audit.includes(digest.slice(2)), 'the audit log does not hold a digest in clear');
   ok(!audit.includes(first.r.slice(2)) && !audit.includes(first.s.slice(2)), 'the audit log does not hold a signature in clear');
+
+  // --- upgrade procedure, as UPGRADING.md gives it ------------------------------------
+  // The plugin process is killed after each step: a restart at any point must still sign.
+  const inContainer = (...args) => execFileSync('docker', ['exec', CONTAINER, ...args], { encoding: 'utf8' });
+  const killPlugin = () => { try { inContainer('pkill', '-f', '/openbao/plugins/secp256k1'); } catch { /* not running */ } };
+  const stillSigns = async () => { killPlugin(); const sig = await signDigest(digest); return sig.r === first.r && sig.s === first.s; };
+  inContainer('cp', '/openbao/plugins/secp256k1', '/openbao/plugins/secp256k1-next');
+  ok(await stillSigns(), 'upgrade: with the new binary installed under a new file name, signing goes on');
+  await must('PUT', 'sys/plugins/catalog/secret/secp256k1', { token: root, body: { sha256: SHA, command: 'secp256k1-next' } });
+  ok(await stillSigns(), 'upgrade: after registering the new file name and hash, signing goes on');
+  await must('PUT', 'sys/plugins/reload/backend', { token: root, body: { plugin: 'secp256k1' } });
+  await signDigest(digest);
+  ok(inContainer('ps').includes('/openbao/plugins/secp256k1-next'), 'upgrade: after the reload the new file is the one running');
+  inContainer('rm', '/openbao/plugins/secp256k1');
+  ok(await stillSigns(), 'upgrade: with the old file removed, signing goes on');
 
   // --- seal and unseal --------------------------------------------------------------
   await must('PUT', 'sys/seal', { token: root });

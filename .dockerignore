@@ -2,3 +2,4 @@
 .git
 dist
 test/live/node_modules
+test/live/.stack

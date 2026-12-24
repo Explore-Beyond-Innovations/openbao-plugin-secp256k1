@@ -12,13 +12,24 @@ the server talks to plugins, so check the plugin against the new version before 
 3. If it fails, or the release notes mention a plugin or SDK change: raise
    `github.com/openbao/openbao/sdk/v2` and `api/v2` in `go.mod`, run `make deps`, read the
    `vendor/` diff, then run `make test`, `make vuln`, `make repro` and `make live`.
-4. A rebuilt binary has a new sha256. Tag a release, copy the new binary to every node's
-   `plugin_directory`, then register it and reload:
+4. A rebuilt binary has a new sha256. Tag a release, then install it **under a new file
+   name**, so the running binary is never replaced in place:
 
    ```sh
-   bao plugin register -sha256="$(cat secp256k1.sha256)" -command=secp256k1 secret secp256k1
+   # a. On every node: copy the new binary next to the old one. Do not overwrite the old file.
+   cp secp256k1 /openbao/plugins/secp256k1-v1.1.0
+   # b. Only when it is on every node: point the plugin at the new file name and hash.
+   bao plugin register -sha256="$(cat secp256k1.sha256)" -command=secp256k1-v1.1.0 secret secp256k1
+   # c. Switch the running plugin to it.
    bao plugin reload -plugin=secp256k1
+   # d. Sign once with an existing key. Then, and only then, remove the old file on every node.
    ```
+
+   Why the order matters: OpenBao checks the file against the registered hash each time it
+   starts the plugin process. Overwriting `secp256k1` first means a plugin restart before the
+   register step is refused with "checksums did not match", and signing stops. With a new file
+   name there is no such gap, and the way back is to register the old name and hash again.
+   Registering before the file is on every node breaks the nodes that lack it.
 
 5. Upgrade a non-production OpenBao first and sign one transaction with an existing key
    before upgrading production. Take a raft snapshot before each upgrade.
@@ -29,4 +40,5 @@ the server talks to plugins, so check the plugin against the new version before 
 - A binary whose sha256 differs from the registered one is still refused.
 - A sign-only token is still refused on every path except its own key.
 
-`make live` checks the last two. The first needs a server that held a key before the upgrade.
+`make live` checks the last two, and runs step 4 with a plugin restart after each part. The
+first needs a server that held a key before the upgrade.
