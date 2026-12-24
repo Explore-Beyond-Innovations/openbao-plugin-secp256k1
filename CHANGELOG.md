@@ -5,6 +5,29 @@
 Fork of `deltaDAO/openbao-plugin-secp256k1` at commit `6d94f5c`, maintained by
 Explore-Beyond-Innovations (Apache-2.0 §4(b) notice of modifications).
 
+**Changed: named keys with versions (a new API and a new binary):**
+- A key now has a name and numbered versions, and each version has its own address.
+  Before, a key was stored under its address and had no versions.
+- New endpoints: `POST keys/<name>` (makes version 1; `create` in policies; an existing
+  name is refused), `GET keys/<name>`, `DELETE keys/<name>`, `POST keys/<name>/rotate`,
+  `POST keys/<name>/config` (`min_version`, `deletion_allowed`), `POST keys/<name>/sign`.
+  `LIST keys` returns names. `POST keys` with no name is gone.
+- Signing takes `{digest, version}` and **`version` is required**: no version is a 400.
+  The response is `{signature, version, address}`.
+- `min_version` retires older versions; it can only go up. A delete is refused until
+  `deletion_allowed` is set.
+- Response fields are snake_case: `public_key`, `latest_version`, `min_version`,
+  `deletion_allowed`, `created_at`. `publicKey` is gone.
+- Version numbers must be whole numbers and `deletion_allowed` must be `true` or `false`
+  (or those as strings, which the CLI sends). `true` or `1.9` is not accepted as a version.
+- **The storage shape changed and there is no migration.** Keys stored by an earlier build
+  (one record per address) are not read by this one. Do not install it over a mount that holds such keys: make
+  new keys after installing this build.
+- Tests check the exact set of fields of every response, and that no response holds a
+  stored private key, in the unit tests and in the live job.
+- The live job also checks rotation on Anvil, the sign-only policy, a container restart
+  and a raft snapshot restore after a delete.
+
 **Added (no change to the plugin's behaviour or binary):**
 - CI on every pull request: unit tests, vulnerability scan, a build-twice hash comparison
   (`make repro`), and a live job that runs the built binary in OpenBao 2.7.4 and signs
