@@ -14,6 +14,11 @@ Explore-Beyond-Innovations (Apache-2.0 §4(b) notice of modifications).
 - `make up` / `make down`: the live stack left running, with its tokens written to a local
   file, to try the plugin by hand. `make audit`: staticcheck and gosec, also a CI job.
 - A test used a deprecated curve call (`S256()`); it now uses `Params()`. Tests only.
+- Tests assert the exact fields of every response and that the stored private key appears
+  in none of them; the live checks assert the reason for each refusal, and run the
+  upgrade steps of `UPGRADING.md` with a plugin restart after each.
+- The release workflow refuses a tag that is not on `master` and runs the vulnerability
+  scan, the static analysis and the live job before it publishes.
 - `.dockerignore`, so the build does not depend on local files; `UPGRADING.md`.
 
 ## 1.0.0 (unreleased)
