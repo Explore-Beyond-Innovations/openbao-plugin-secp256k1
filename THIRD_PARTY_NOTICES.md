@@ -48,6 +48,7 @@ source is the module at the listed version (also in `vendor/`).
 | `github.com/pmezard/go-difflib` | v1.0.1-0.20181226105442-5d4384ee4fb2 | BSD-style |
 | `github.com/ryanuber/go-glob` | v1.0.0 | MIT |
 | `github.com/stretchr/testify` | v1.11.1 | MIT |
+| `github.com/tink-crypto/tink-go/v2` | v2.6.0 | Apache-2.0 |
 | `golang.org/x/crypto` | v0.60.0 | BSD-style |
 | `golang.org/x/net` | v0.64.0 | BSD-style |
 | `golang.org/x/sys` | v0.50.0 | BSD-style |

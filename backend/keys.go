@@ -1,9 +1,10 @@
 // Copyright © 2020 Kaleido
-// Modifications copyright © 2026 deltaDAO: rewritten. Keys are only generated (never
+// Modifications copyright © 2026 deltaDAO: rewritten. Keys were only generated (never
 // imported or exported), digests must be exactly 32 bytes, nothing about keys is logged,
 // and signing uses github.com/decred/dcrd/dcrec/secp256k1. See CHANGELOG.md.
 // Modifications copyright © 2026 Explore-Beyond-Innovations: keys have a name and numbered
-// versions, and signing must name a version. See CHANGELOG.md.
+// versions, and signing must name a version; a key can be imported wrapped (import.go).
+// See CHANGELOG.md.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -42,12 +43,12 @@ const (
 )
 
 var (
-	namePattern   = regexp.MustCompile(`^[a-z0-9][a-z0-9-]*$`)
+	namePattern   = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]*[a-z0-9])?$`)
 	numberPattern = regexp.MustCompile(`^[0-9]{1,9}$`)
 	digestPattern = regexp.MustCompile(`^0x[0-9a-fA-F]{64}$`)
 )
 
-// keyVersion is one generated key. Each version has its own address.
+// keyVersion is one key. Each version has its own address.
 type keyVersion struct {
 	Address string `json:"address"`
 	// Hex of the 32-byte scalar, without 0x.
@@ -55,14 +56,18 @@ type keyVersion struct {
 	// Hex of the uncompressed public key without the 0x04 prefix (X || Y).
 	PublicKey string    `json:"public_key"`
 	CreatedAt time.Time `json:"created_at"`
+	// True when the caller brought this key in; false when the plugin generated it.
+	Imported bool `json:"imported"`
 }
 
 // keyRecord is the stored record for one name (seal-wrapped where the seal supports it).
 type keyRecord struct {
-	LatestVersion   int                 `json:"latest_version"`
-	MinVersion      int                 `json:"min_version"`
-	DeletionAllowed bool                `json:"deletion_allowed"`
-	Versions        map[int]*keyVersion `json:"versions"`
+	LatestVersion   int  `json:"latest_version"`
+	MinVersion      int  `json:"min_version"`
+	DeletionAllowed bool `json:"deletion_allowed"`
+	// True when version 1 was imported. It stays true after version 1 is retired.
+	Imported bool                `json:"imported"`
+	Versions map[int]*keyVersion `json:"versions"`
 }
 
 // ethereumAddress is the last 20 bytes of keccak256(X || Y), lower-case and 0x-prefixed.
@@ -75,7 +80,7 @@ func ethereumAddress(pub *secp256k1.PublicKey) string {
 // checkName validates a key name from a request path.
 func checkName(name string) error {
 	if len(name) > maxNameLength || !namePattern.MatchString(name) {
-		return fmt.Errorf("key name must be 1 to %d lower-case letters, digits and dashes, and must not start with a dash", maxNameLength)
+		return fmt.Errorf("key name must be 1 to %d lower-case letters, digits and dashes, and must not start or end with a dash", maxNameLength)
 	}
 	return nil
 }
@@ -148,6 +153,11 @@ func generateVersion() (*keyVersion, error) {
 	}
 	defer priv.Zero()
 
+	return versionFrom(priv, false), nil
+}
+
+// versionFrom builds the stored form of a key.
+func versionFrom(priv *secp256k1.PrivateKey, imported bool) *keyVersion {
 	keyBytes := priv.Serialize()
 	defer clear(keyBytes)
 
@@ -157,7 +167,8 @@ func generateVersion() (*keyVersion, error) {
 		PrivateKey: hex.EncodeToString(keyBytes),
 		PublicKey:  hex.EncodeToString(pub.SerializeUncompressed()[1:]),
 		CreatedAt:  time.Now().UTC(),
-	}, nil
+		Imported:   imported,
+	}
 }
 
 func load(ctx context.Context, storage logical.Storage, name string) (*keyRecord, error) {
@@ -217,7 +228,7 @@ func (b *backend) createKey(ctx context.Context, req *logical.Request, data *fra
 	if err := checkName(name); err != nil {
 		return badRequest("%s", err.Error())
 	}
-	// Creation takes no input; refuse any field (e.g. a key to import) loudly.
+	// Creation takes no input; a key is imported on its own path, wrapped.
 	if field, found := unknownField(req); found {
 		return badRequest("unexpected field %q: a key is generated inside OpenBao and takes no input", field)
 	}
@@ -299,6 +310,7 @@ func (b *backend) readKey(ctx context.Context, req *logical.Request, data *frame
 			"address":    version.Address,
 			"public_key": version.PublicKey,
 			"created_at": version.CreatedAt.Format(time.RFC3339),
+			"imported":   version.Imported,
 		}
 	}
 	return &logical.Response{Data: map[string]interface{}{
@@ -306,6 +318,7 @@ func (b *backend) readKey(ctx context.Context, req *logical.Request, data *frame
 		"latest_version":   record.LatestVersion,
 		"min_version":      record.MinVersion,
 		"deletion_allowed": record.DeletionAllowed,
+		"imported":         record.Imported,
 		"versions":         versions,
 	}}, nil
 }

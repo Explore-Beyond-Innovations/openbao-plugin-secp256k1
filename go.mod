@@ -6,6 +6,7 @@ require (
 	github.com/decred/dcrd/dcrec/secp256k1/v4 v4.4.1
 	github.com/openbao/openbao/api/v2 v2.6.0
 	github.com/openbao/openbao/sdk/v2 v2.6.3
+	github.com/tink-crypto/tink-go/v2 v2.6.0
 	golang.org/x/crypto v0.60.0
 )
 
