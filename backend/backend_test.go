@@ -116,7 +116,7 @@ func TestGenerateListReadSign(t *testing.T) {
 		t.Fatalf("recovered %s, want %s", got, address)
 	}
 	// EIP-2: s in the lower half of the curve order.
-	halfOrder := new(big.Int).Rsh(secp256k1.S256().N, 1)
+	halfOrder := new(big.Int).Rsh(secp256k1.Params().N, 1)
 	if new(big.Int).SetBytes(signature[32:64]).Cmp(halfOrder) > 0 {
 		t.Fatal("s is not normalised to the lower half")
 	}

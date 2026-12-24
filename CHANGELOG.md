@@ -11,6 +11,9 @@ Explore-Beyond-Innovations (Apache-2.0 §4(b) notice of modifications).
   transactions for Anvil (`make live`, `test/live/`).
 - A weekly vulnerability scan and a release workflow that attaches the binary and its
   sha256 to a tag.
+- `make up` / `make down`: the live stack left running, with its tokens written to a local
+  file, to try the plugin by hand. `make audit`: staticcheck and gosec, also a CI job.
+- A test used a deprecated curve call (`S256()`); it now uses `Params()`. Tests only.
 - `.dockerignore`, so the build does not depend on local files; `UPGRADING.md`.
 
 ## 1.0.0 (unreleased)

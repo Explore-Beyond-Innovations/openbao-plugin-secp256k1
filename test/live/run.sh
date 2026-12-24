@@ -1,6 +1,9 @@
 #!/bin/sh
 # Starts a real OpenBao (raft storage) with the built plugin, plus Anvil, and runs checks.cjs.
 # Files are copied into an image, not mounted, so it also works where mounts are restricted.
+#   run.sh        run the checks, then remove everything
+#   run.sh up     run the checks, then leave the stack running and write .stack/stack.env
+#   run.sh down   remove a stack left by "up"
 set -eu
 cd "$(dirname "$0")"
 root=$(cd ../.. && pwd)
@@ -15,17 +18,31 @@ test -f "$bin" || { echo "no plugin binary at $bin: run 'make build' first" >&2;
 test -d node_modules/viem || { echo "run 'npm ci' in test/live first" >&2; exit 1; }
 sha=$(sha256sum "$bin" 2>/dev/null | cut -d' ' -f1 || shasum -a 256 "$bin" | cut -d' ' -f1)
 
+mode=${1:-check}
 id=secp-live-$$
+[ "$mode" = check ] || id=secp-dev
+remove() {
+  docker rm -f "$id-bao" "$id-anvil" >/dev/null 2>&1 || true
+  docker rmi "$id" >/dev/null 2>&1 || true
+  rm -rf .stack
+}
+if [ "$mode" = down ]; then
+  remove
+  echo "stack removed"
+  exit 0
+fi
+[ "$mode" = check ] || remove
+
 ctx=$(mktemp -d)
 cleanup() {
   status=$?
+  rm -rf "$ctx"
   if [ "$status" -ne 0 ]; then
     echo "--- openbao log ---" >&2
     docker logs "$id-bao" 2>&1 | tail -40 >&2 || true
   fi
-  docker rm -f "$id-bao" "$id-anvil" >/dev/null 2>&1 || true
-  docker rmi "$id" >/dev/null 2>&1 || true
-  rm -rf "$ctx"
+  # "up" keeps a stack that passed its checks.
+  if [ "$mode" = check ] || [ "$status" -ne 0 ]; then remove; fi
   exit "$status"
 }
 trap cleanup EXIT INT TERM
@@ -40,4 +57,16 @@ docker run -d --name "$id-anvil" -p "127.0.0.1:$ANVIL_PORT:8545" --entrypoint an
   --host 0.0.0.0 >/dev/null
 
 BAO_ADDR="http://127.0.0.1:$BAO_PORT" ANVIL_RPC="http://127.0.0.1:$ANVIL_PORT" \
-  PLUGIN_SHA256="$sha" BAO_CONTAINER="$id-bao" node checks.cjs
+  PLUGIN_SHA256="$sha" BAO_CONTAINER="$id-bao" KEEP_STACK="$([ "$mode" = up ] && echo 1 || true)" node checks.cjs
+
+if [ "$mode" = up ]; then
+  cat <<MSG
+
+The stack is running. OpenBao: http://127.0.0.1:$BAO_PORT   Anvil: http://127.0.0.1:$ANVIL_PORT
+Tokens and the key's address: test/live/.stack/stack.env (local test values only)
+  . test/live/.stack/stack.env
+  curl -s -H "X-Vault-Token: \$ROOT_TOKEN" "\$BAO_ADDR/v1/secp/keys/\$KEY_ADDRESS"
+  docker exec $id-bao cat /openbao/logs/audit.log
+Stop it with: make down
+MSG
+fi

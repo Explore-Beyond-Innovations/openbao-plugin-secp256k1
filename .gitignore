@@ -27,3 +27,4 @@ CLAUDE.local.md
 
 # Live checks
 node_modules/
+test/live/.stack/

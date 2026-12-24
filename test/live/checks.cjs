@@ -1,5 +1,7 @@
 // Live checks against a real OpenBao and Anvil. Started by run.sh; exits non-zero on the first failure.
 const { execFileSync } = require('node:child_process');
+const fs = require('node:fs');
+const path = require('node:path');
 const crypto = require('node:crypto');
 const v = require('viem');
 const { toAccount } = require('viem/accounts');
@@ -192,6 +194,14 @@ const randomDigest = () => `0x${crypto.randomBytes(32).toString('hex')}`;
   let after = null;
   await waitFor('the key to sign again', async () => { after = await signDigest(digest); return true; });
   ok(after.r === first.r && after.s === first.s, 'after unseal the same key signs again');
+
+  // "make up": leave what a person needs to try the running stack by hand.
+  if (process.env.KEEP_STACK) {
+    const dir = path.join(__dirname, '.stack');
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    const env = { BAO_ADDR: BAO, ANVIL_RPC: RPC, ROOT_TOKEN: root, UNSEAL_KEY: unsealKey, SIGNER_TOKEN: signer, KEY_ADDRESS: addr, BAO_CONTAINER: CONTAINER };
+    fs.writeFileSync(path.join(dir, 'stack.env'), Object.entries(env).map(([k, val]) => `${k}='${val}'\n`).join(''), { mode: 0o600 });
+  }
 
   console.log(`\n${passed} checks passed`);
 })().catch((e) => {
