@@ -1,6 +1,7 @@
 // Copyright © 2020 Kaleido
 // Modifications copyright © 2026 deltaDAO: new API (keys, sign a digest); removed key
 // import, key export and transaction building. See CHANGELOG.md.
+// Modifications copyright © 2026 Explore-Beyond-Innovations: named, versioned keys.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -21,48 +22,81 @@ import (
 	"github.com/openbao/openbao/sdk/v2/logical"
 )
 
-//	LIST   keys                  list key addresses
-//	POST   keys                  generate a new key inside OpenBao (no fields)
-//	GET    keys/<address>        address and public key
-//	DELETE keys/<address>        delete a key (administrators only, by policy)
-//	POST   keys/<address>/sign   sign a 32-byte digest: {digest: 0x<64 hex>}
+//	LIST   keys                 list key names
+//	POST   keys/<name>          generate version 1 of a new key (no fields; `create` in policies)
+//	GET    keys/<name>          versions with their addresses and public keys
+//	DELETE keys/<name>          delete a key, only once deletion_allowed is set
+//	POST   keys/<name>/rotate   generate the next version (a new address)
+//	POST   keys/<name>/config   {min_version, deletion_allowed}
+//	POST   keys/<name>/sign     sign a 32-byte digest: {digest: 0x<64 hex>, version: n}
 //
-// A key's address is its Ethereum address (lower-case, 0x-prefixed).
+// A name is lower-case letters, digits and dashes.
 func paths(b *backend) []*framework.Path {
+	name := map[string]*framework.FieldSchema{
+		"name": {Type: framework.TypeString, Description: "Key name: lower-case letters, digits and dashes."},
+	}
+	with := func(extra map[string]*framework.FieldSchema) map[string]*framework.FieldSchema {
+		fields := map[string]*framework.FieldSchema{"name": name["name"]}
+		for k, v := range extra {
+			fields[k] = v
+		}
+		return fields
+	}
 	return []*framework.Path{
 		{
 			Pattern: "keys/?$",
 			Callbacks: map[logical.Operation]framework.OperationFunc{
-				logical.ListOperation:   b.listKeys,
-				logical.UpdateOperation: b.createKey,
+				logical.ListOperation: b.listKeys,
 			},
-			HelpSynopsis:    "List keys, or generate a new key.",
-			HelpDescription: "LIST returns the key addresses. POST generates a new secp256k1 key inside OpenBao and returns its address. Importing a key is not supported.",
+			HelpSynopsis:    "List keys.",
+			HelpDescription: "LIST returns the key names.",
 		},
 		{
-			Pattern: "keys/" + framework.GenericNameRegex("address") + "$",
-			Fields: map[string]*framework.FieldSchema{
-				"address": {Type: framework.TypeString, Description: "Key address (lower-case, 0x-prefixed)."},
-			},
+			Pattern:        "keys/" + framework.GenericNameRegex("name") + "$",
+			Fields:         name,
 			ExistenceCheck: b.keyExists,
 			Callbacks: map[logical.Operation]framework.OperationFunc{
+				// POST on a new name is a create; on an existing name it is an update, which createKey refuses.
+				logical.CreateOperation: b.createKey,
+				logical.UpdateOperation: b.createKey,
 				logical.ReadOperation:   b.readKey,
 				logical.DeleteOperation: b.deleteKey,
 			},
-			HelpSynopsis:    "Read or delete a key.",
-			HelpDescription: "GET returns the address and the uncompressed public key. DELETE removes the key permanently.",
+			HelpSynopsis:    "Generate, read or delete a key.",
+			HelpDescription: "POST generates version 1 of a new secp256k1 key inside OpenBao and returns its address; it never replaces an existing key. GET returns each live version's address and uncompressed public key. DELETE removes the key and all its versions, only once deletion_allowed is set.",
 		},
 		{
-			Pattern: "keys/" + framework.GenericNameRegex("address") + "/sign$",
-			Fields: map[string]*framework.FieldSchema{
-				"address": {Type: framework.TypeString, Description: "Key address (lower-case, 0x-prefixed)."},
-				"digest":  {Type: framework.TypeString, Description: "The 32-byte digest to sign, as 0x-prefixed hex."},
+			Pattern: "keys/" + framework.GenericNameRegex("name") + "/rotate$",
+			Fields:  name,
+			Callbacks: map[logical.Operation]framework.OperationFunc{
+				logical.UpdateOperation: b.rotateKey,
 			},
+			HelpSynopsis:    "Generate the next version of a key.",
+			HelpDescription: "Adds a new version with a new address. Earlier versions keep signing until min_version is raised past them.",
+		},
+		{
+			Pattern: "keys/" + framework.GenericNameRegex("name") + "/config$",
+			Fields: with(map[string]*framework.FieldSchema{
+				"min_version":      {Type: framework.TypeInt, Description: "Lowest version that may sign. It can only go up."},
+				"deletion_allowed": {Type: framework.TypeBool, Description: "Whether the key may be deleted."},
+			}),
+			Callbacks: map[logical.Operation]framework.OperationFunc{
+				logical.UpdateOperation: b.configKey,
+			},
+			HelpSynopsis:    "Configure a key.",
+			HelpDescription: "Raises min_version, which retires older versions for good, and sets deletion_allowed.",
+		},
+		{
+			Pattern: "keys/" + framework.GenericNameRegex("name") + "/sign$",
+			Fields: with(map[string]*framework.FieldSchema{
+				"digest":  {Type: framework.TypeString, Description: "The 32-byte digest to sign, as 0x-prefixed hex."},
+				"version": {Type: framework.TypeInt, Description: "The key version to sign with. Required."},
+			}),
 			Callbacks: map[logical.Operation]framework.OperationFunc{
 				logical.UpdateOperation: b.signDigest,
 			},
-			HelpSynopsis:    "Sign a 32-byte digest.",
-			HelpDescription: "Returns the 65-byte signature r || s || v as 0x-prefixed hex, with v the recovery id (0 or 1) and s in the lower half of the curve order.",
+			HelpSynopsis:    "Sign a 32-byte digest with one version of a key.",
+			HelpDescription: "Returns the 65-byte signature r || s || v as 0x-prefixed hex, with v the recovery id (0 or 1) and s in the lower half of the curve order, plus the version and its address.",
 		},
 	}
 }
