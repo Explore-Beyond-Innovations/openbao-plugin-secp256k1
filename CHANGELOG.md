@@ -21,8 +21,11 @@ Explore-Beyond-Innovations (Apache-2.0 §4(b) notice of modifications).
 - Version numbers must be whole numbers and `deletion_allowed` must be `true` or `false`
   (or those as strings, which the CLI sends). `true` or `1.9` is not accepted as a version.
 - **The storage shape changed and there is no migration.** Keys stored by an earlier build
-  (one record per address) are not read by this one. Do not install it over a mount that
-  holds such keys: make new keys after installing this build.
+  (one record per address) are refused by this one with an error on read, sign, rotate,
+  config and delete, and are left untouched in storage. Do not install it over a mount
+  that holds such keys: make new keys after installing this build.
+- Retiring a version or deleting a key is undone by restoring a raft snapshot taken before
+  it. The documents now say so, and the live job checks it.
 - Tests check the exact set of fields of every response, and that no response holds a
   stored private key, in the unit tests and in the live job.
 - The live job also checks rotation on Anvil, the sign-only policy, a container restart

@@ -17,7 +17,11 @@ Report vulnerabilities privately through the repository's security advisories ("
   "latest" would, after a rotation, sign with a key the caller did not expect while the
   caller still used the old address. The caller should also check that the `address` in
   the response is the one it expects.
-- `min_version` only goes up. A version below it can never sign again through this API.
+- `min_version` only goes up. A version below it is refused by this API from then on,
+  unless a raft snapshot taken before the change is restored. A restore brings back
+  whatever the snapshot held: the old `min_version`, the old `deletion_allowed`, and any
+  key deleted since. So guard snapshots as you guard the keys, and after a restore set
+  `min_version` again.
   Its key stays in the stored record until the whole key is deleted.
 - A key cannot be deleted until `deletion_allowed` is set through `keys/<name>/config`.
   Keep `config` and `delete` away from the signing service.
