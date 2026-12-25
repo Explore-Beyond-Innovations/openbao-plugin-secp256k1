@@ -61,8 +61,15 @@ Explore-Beyond-Innovations (Apache-2.0 §4(b) notice of modifications).
   address. Refused while `exportable` is false and for a retired version. It is the only
   path that returns a private key.
 - `POST keys/<name>` now accepts `exportable`; any other field is still refused.
+- The version in the export path has one spelling: `1` is accepted, `01` is refused, so
+  a policy or an alert on the exact path covers that version.
 - The stored record gains one field. Keys stored by the previous build read as not
   exportable; no migration is needed.
+- Going back to the previous build: it does not know the field and drops it on any write
+  to a key (rotate, config), so that key reads `exportable: false` afterwards even if it
+  was exported.
+- The recommended key ceremony policy now denies the `exportable` parameter on create and
+  config; turning export on has its own policy. The live job checks the policy.
 - The live job exports a key, sends a transaction on Anvil signed locally with it, and
   checks the policies, the audit entries, and that no exported key is in any log.
 

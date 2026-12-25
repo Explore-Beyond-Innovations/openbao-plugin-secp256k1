@@ -68,6 +68,19 @@ func notExportable(t *testing.T, b *backend, s logical.Storage, name string) {
 	}
 }
 
+func storedRecord(t *testing.T, s logical.Storage, name string) *keyRecord {
+	t.Helper()
+	entry, err := s.Get(context.Background(), keysPrefix+name)
+	if err != nil || entry == nil {
+		t.Fatalf("no stored record for %s: %v", name, err)
+	}
+	var record keyRecord
+	if err := entry.DecodeJSON(&record); err != nil {
+		t.Fatal(err)
+	}
+	return &record
+}
+
 func TestExport(t *testing.T) {
 	b, s := setup(t)
 	first := create(t, b, s, "k")
@@ -146,10 +159,20 @@ func TestExportRefusals(t *testing.T) {
 		"1.0":  "whole number, 1 or more",
 		"2x":   "whole number, 1 or more",
 		"true": "whole number, 1 or more",
+		// A live version has one spelling: a policy on the exact path must not be sidestepped.
+		"02":        "no leading zero",
+		"000000003": "no leading zero",
 	} {
 		resp, err := exportRequest(t, b, s, "k", version)
-		if msg := refused(t, "export of version "+version, resp, err); !strings.Contains(msg, reason) {
+		msg := refused(t, "export of version "+version, resp, err)
+		if !strings.Contains(msg, reason) {
 			t.Fatalf("version %s: wrong reason: %s", version, msg)
+		}
+		// No refusal holds a key.
+		for _, stored := range storedRecord(t, s, "k").Versions {
+			if strings.Contains(strings.ToLower(msg), stored.PrivateKey) {
+				t.Fatalf("version %s: the refusal holds a private key", version)
+			}
 		}
 	}
 	resp, err = exportRequest(t, b, s, "missing", "1")
@@ -163,16 +186,9 @@ func TestExportRefusals(t *testing.T) {
 		t.Fatal("two versions exported the same key")
 	}
 	// A stored entry above latest_version is not a version.
-	entry, err := s.Get(context.Background(), keysPrefix+"k")
-	if err != nil {
-		t.Fatal(err)
-	}
-	var record keyRecord
-	if err := entry.DecodeJSON(&record); err != nil {
-		t.Fatal(err)
-	}
+	record := storedRecord(t, s, "k")
 	record.Versions[4] = record.Versions[3]
-	if err := store(context.Background(), s, "k", &record); err != nil {
+	if err := store(context.Background(), s, "k", record); err != nil {
 		t.Fatal(err)
 	}
 	resp, err = exportRequest(t, b, s, "k", "4")

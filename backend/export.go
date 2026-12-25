@@ -16,6 +16,7 @@ package backend
 
 import (
 	"context"
+	"strconv"
 
 	"github.com/openbao/openbao/sdk/v2/framework"
 	"github.com/openbao/openbao/sdk/v2/logical"
@@ -28,9 +29,11 @@ func (b *backend) exportKey(ctx context.Context, req *logical.Request, data *fra
 	if err := checkName(name); err != nil {
 		return badRequest("%s", err.Error())
 	}
-	number, valid := wholeNumber(data.Get("version").(string))
-	if !valid || number < 1 {
-		return badRequest("version must be a whole number, 1 or more")
+	// One spelling per version, so a policy or an alert on the exact path cannot be sidestepped.
+	raw := data.Get("version").(string)
+	number, valid := wholeNumber(raw)
+	if !valid || number < 1 || strconv.Itoa(number) != raw {
+		return badRequest("version must be a whole number, 1 or more, with no leading zero")
 	}
 
 	b.lock.RLock()

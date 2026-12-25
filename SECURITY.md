@@ -9,8 +9,10 @@ Report vulnerabilities privately through the repository's security advisories ("
   supports it. One stored record holds every version of a name.
 - A private key is returned by one path only, `export`, and only for a key whose
   `exportable` flag is on (see below). A key that is deleted can only come
-  back from a raft snapshot taken before the delete or, for an imported key, from whoever
-  still holds the key outside OpenBao and may import.
+  back from a raft snapshot taken before the delete or, for a key that was imported or
+  exported, from whoever still holds it outside OpenBao and may import. Deleting or
+  retiring such a key in OpenBao does not stop it signing outside OpenBao: move the funds
+  and the on-chain roles to a new key first.
 - A key can be imported once, as version 1 of a new name (`POST keys/<name>/import`). It
   must be wrapped to the mount's wrapping key (RSA-4096 OAEP with SHA-256, then AES-KWP),
   so it is never in a request in clear; a plain key is refused. An imported key is marked
@@ -29,16 +31,29 @@ Report vulnerabilities privately through the repository's security advisories ("
   name that exists and one that does not. A caller with a valid ciphertext that has not been used is told when
   the name is taken.
 - **Export.** `exportable` is false by default. It is turned on through `config`, or when
-  the key is made, and it can never be turned off, so a key that reads `exportable: true`
+  the key is made, and this API never turns it off, so a key that reads `exportable: true`
   may exist outside OpenBao from then on. `GET export/<name>/<version>` returns the
-  private key of a live version; a retired one is refused. This follows the built-in
-  Transit engine, with one difference: a request to turn the flag off is refused, where
-  Transit ignores it silently.
-- **The protection against export is the policy, not the plugin.** Whoever holds `config`
-  on a key can turn export on, and whoever also holds `export` can then take the key,
-  including a key made long before. No running service gets either path. Each call is in
-  the audit log by its path and the caller's policies; the exported key is there only as
-  an HMAC. Alert on any request to `export/` and on any `config` request.
+  private key of a live version; a retired one is refused. A version has one spelling in
+  that path: `1` is accepted, `01` is refused. This follows the built-in Transit engine,
+  with one difference: a request to turn the flag off is refused, where Transit ignores
+  it silently.
+- **`exportable: false` does not prove that a key never left OpenBao.** Two things outside
+  this API clear the flag after an export: restoring a raft snapshot taken before the flag
+  was turned on, and going back to a build from before export existed and then writing to
+  the key (a rotate or a config change), because that build drops the field. The audit
+  log is the record of what was exported, not the flag.
+- **The protection against export is the policy, not the plugin.** Two requests turn
+  export on: `config` with `exportable`, and a create (`POST keys/<name>`) with
+  `exportable`. Whoever may send either, and also holds `export`, can take the key,
+  including a key made long before. No running service gets any of these paths, and the
+  key ceremony policy below denies the `exportable` parameter on both. Each call is in
+  the audit log by its path and the caller's policies. Alert on any request to `export/`,
+  on any `config` request, and on any create request whose data has `exportable`.
+- **The exported key is in the audit log only as an HMAC, on two conditions:** no audit
+  device is set to `log_raw`, and `private_key` is not in the mount's
+  `audit_non_hmac_response_keys`. A raw audit device writes the exported key in clear.
+  Check both before granting `export` (`bao audit list -detailed` and
+  `bao read sys/mounts/secp/tune`).
 - A key has numbered versions. `rotate` adds a version; it does not change the old ones.
   **A new version is a new address.** Fund it and grant it its on-chain roles before the
   service switches to it. Then move the funds off the old address, and only then raise
@@ -49,9 +64,10 @@ Report vulnerabilities privately through the repository's security advisories ("
   the response is the one it expects.
 - `min_version` only goes up. A version below it is refused by this API from then on,
   unless a raft snapshot taken before the change is restored. A restore brings back
-  whatever the snapshot held: the old `min_version`, the old `deletion_allowed`, and any
-  key deleted since. So guard snapshots as you guard the keys, and after a restore set
-  `min_version` again.
+  whatever the snapshot held: the old `min_version`, the old `deletion_allowed`, the old
+  `exportable`, and any key deleted since. So guard snapshots as you guard the keys, and
+  after a restore set `min_version` again, and set `exportable` again on every key the
+  audit log shows was exported.
   Its key stays in the stored record until the whole key is deleted.
 - A key cannot be deleted until `deletion_allowed` is set through `keys/<name>/config`.
   Keep `config` and `delete` away from the signing service.
@@ -74,16 +90,26 @@ path "secp/keys/<name>"      { capabilities = ["read"] }
 This token can sign with that key and read its addresses. It cannot create, rotate,
 configure, delete, list or export keys, and it cannot use another key. Do not use a `*` in
 the signing service's paths: `secp/keys/*` would also match `rotate`, `config` and
-`import`, and `config` is what turns export on.
+`import`, and `config` can turn export on.
 
 Key ceremony (administrators, short-lived token), per key:
 
 ```hcl
-path "secp/keys"               { capabilities = ["list"] }
-path "secp/keys/<name>"        { capabilities = ["create", "read"] }
+path "secp/keys" { capabilities = ["list"] }
+path "secp/keys/<name>" {
+  capabilities      = ["create", "read"]
+  denied_parameters = { "exportable" = [] }
+}
 path "secp/keys/<name>/rotate" { capabilities = ["update"] }
-path "secp/keys/<name>/config" { capabilities = ["update"] }
+path "secp/keys/<name>/config" {
+  capabilities      = ["update"]
+  denied_parameters = { "exportable" = [] }
+}
 ```
+
+`denied_parameters` makes OpenBao refuse (403) any create or config request that carries
+`exportable`, whatever its value. So this token can make a key and change its other
+settings, and it cannot make any key exportable.
 
 Add `delete` on `secp/keys/<name>` only for the session that retires a key.
 
@@ -96,12 +122,19 @@ path "secp/keys/<name>/import" { capabilities = ["update"] }
 
 The signing service never gets either line.
 
-Exporting a key (a separate, short-lived token, for the one session that needs it):
+Turning export on (a separate, short-lived token, for the rare session that needs it):
 
 ```hcl
-path "secp/export/<name>/*" { capabilities = ["read"] }
+path "secp/keys/<name>/config" { capabilities = ["update"] }
 ```
 
-Turning `exportable` on needs `update` on `secp/keys/<name>/config`, which the key
-ceremony policy above has. Keep the two on different tokens where you can, so that taking
-a key needs both.
+Exporting a key (another separate, short-lived token), one line per version:
+
+```hcl
+path "secp/export/<name>/<version>" { capabilities = ["read"] }
+```
+
+Name the version. `secp/export/<name>/*` would also cover every version made later by a
+rotation. Keep the two policies on different tokens, so that taking a key needs both.
+The first must be on a token of its own: on a token that also has the key ceremony
+policy, that policy's `denied_parameters` still applies and the request is refused.

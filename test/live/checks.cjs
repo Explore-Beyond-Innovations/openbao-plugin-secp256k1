@@ -557,6 +557,10 @@ const randomDigest = () => `0x${crypto.randomBytes(32).toString('hex')}`;
   }
   const stillOn = await readKey(EXPORTED);
   ok(stillOn.exportable === true && stillOn.deletion_allowed === false && (await statusOf('GET', exportPath(EXPORTED, 1), { token: exporter })) === 200, 'the flag still reads true, the refused request changed nothing, and the key still exports');
+  for (const spelling of ['01', '000000001']) {
+    const r = await bao('GET', exportPath(EXPORTED, spelling), { token: exporter });
+    ok(r.status === 400 && errorsOf(r).includes('no leading zero') && !JSON.stringify(r.json).includes(exportedKey.slice(2)), `export of version 1 spelled ${spelling} is refused (400)`);
+  }
   const exporterMayNot = [
     ['sign', 'POST', `${MOUNT}/keys/${EXPORTED}/sign`, { digest, version: 1 }], ['rotate', 'POST', `${MOUNT}/keys/${EXPORTED}/rotate`, undefined],
     ['config', 'POST', exportedConfig, { deletion_allowed: true }], ['read', 'GET', `${MOUNT}/keys/${EXPORTED}`, undefined],
@@ -581,6 +585,27 @@ const randomDigest = () => `0x${crypto.randomBytes(32).toString('hex')}`;
   const atCreationExport = await bao('GET', exportPath('evm-exportable-new', 1), { token: root });
   ok(onlyFields(atCreation, 'name', 'version', 'address') && atCreationExport.status === 200 && atCreationExport.json.data.address === atCreation.address, 'a key made with exportable: true exports');
   ok(await notExportable(NAME, root), 'the signing key, never made exportable, still refuses export');
+
+  // The recommended ceremony policy: everything but the exportable flag.
+  const CEREMONY = 'evm-ceremony';
+  await must('PUT', 'sys/policies/acl/ceremony', { token: root, body: { policy:
+    `path "${MOUNT}/keys/${CEREMONY}" { capabilities = ["create", "read"] denied_parameters = { "exportable" = [] } }\n`
+    + `path "${MOUNT}/keys/${CEREMONY}/config" { capabilities = ["update"] denied_parameters = { "exportable" = [] } }\n` } });
+  const ceremony = await tokenFor('ceremony');
+  const ceremonyConfig = `${MOUNT}/keys/${CEREMONY}/config`;
+  ok((await statusOf('POST', `${MOUNT}/keys/${CEREMONY}`, { token: ceremony, body: { exportable: true } })) === 403 && (await statusOf('GET', `${MOUNT}/keys/${CEREMONY}`, { token: root })) === 404,
+    'the ceremony token cannot make a key with exportable (403), and no key is made');
+  ok((await statusOf('POST', `${MOUNT}/keys/${CEREMONY}`, { token: ceremony })) === 200 && (await statusOf('POST', ceremonyConfig, { token: ceremony, body: { deletion_allowed: true } })) === 200,
+    'the ceremony token makes a plain key and changes its other settings');
+  ok((await statusOf('POST', ceremonyConfig, { token: ceremony, body: { exportable: true } })) === 403 && (await statusOf('POST', ceremonyConfig, { token: ceremony, body: { exportable: false } })) === 403
+    && (await notExportable(CEREMONY, root)), 'the ceremony token cannot send exportable to config (403), and the key stays not exportable');
+  // Turning export on is its own policy, on its own token; added to the ceremony policy, the denial still wins.
+  await must('PUT', 'sys/policies/acl/export-on', { token: root, body: { policy: `path "${MOUNT}/keys/${CEREMONY}/config" { capabilities = ["update"] }\n` } });
+  const ceremonyAndOn = (await must('POST', 'auth/token/create', { token: root, body: { policies: ['ceremony', 'export-on'], no_default_policy: true } })).auth.client_token;
+  ok((await statusOf('POST', ceremonyConfig, { token: ceremonyAndOn, body: { exportable: true } })) === 403 && (await notExportable(CEREMONY, root)), 'a token with the ceremony policy and the export-on policy still cannot turn exportable on (403)');
+  const exportOn = await tokenFor('export-on');
+  ok((await statusOf('POST', ceremonyConfig, { token: exportOn, body: { exportable: true } })) === 200 && (await readKey(CEREMONY)).exportable === true
+    && (await statusOf('GET', exportPath(CEREMONY, 1), { token: exportOn })) === 403, 'the export-on token turns exportable on, and cannot export (403)');
 
   // The exported keys may be in no log; the flag change and each export must be in the audit log.
   const exportedKeys = [exportedKey, secondExport.json.data.private_key, atCreationExport.json.data.private_key].map((hex) => Buffer.from(hex.slice(2), 'hex'));

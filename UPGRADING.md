@@ -31,6 +31,12 @@ the server talks to plugins, so check the plugin against the new version before 
    name there is no such gap, and the way back is to register the old name and hash again.
    Registering before the file is on every node breaks the nodes that lack it.
 
+   Going back to a build from before export existed has one side effect: that build does
+   not know the `exportable` field and drops it on any write to a key (a rotate or a config
+   change). Such a key reads `exportable: false` afterwards, even if it was exported. While
+   an older build is registered, do not write to an exportable key; if one was written,
+   set `exportable` again after returning to this build.
+
 5. Upgrade a non-production OpenBao first and sign one transaction with an existing key
    before upgrading production. Take a raft snapshot before each upgrade.
 

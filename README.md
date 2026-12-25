@@ -134,19 +134,25 @@ Export hands a private key out of OpenBao. It works as in the built-in Transit e
 - `exportable` is false unless it is given when the key is made. An administrator turns it
   on with `config`. **Once on, it cannot be turned off**: a request to do so is refused.
 - `GET secp/export/<name>/<version>` returns that version's private key and its address.
-  It is refused while `exportable` is false, and for a retired version.
-- Export is its own path, so it needs its own policy line. The signing service gets
-  neither `config` nor `export`.
+  It is refused while `exportable` is false, and for a retired version. The version is
+  written plainly: `1`, not `01`.
+- Export is its own path, so it needs its own policy line, one per version. The signing
+  service gets neither `config` nor `export`.
 - `GET secp/keys/<name>` shows `exportable`: a key that reads true may exist outside
-  OpenBao.
+  OpenBao. A key that reads false may too, after a snapshot restore or a rollback of the
+  plugin; see [SECURITY.md](SECURITY.md).
 
 ```sh
 bao write secp/keys/<name>/config exportable=true
 bao read secp/export/<name>/1
 ```
 
-Whoever holds both `config` and `export` on a key can take it. Give them only to a
-short-lived token at a key ceremony, and watch the audit log for both paths.
+Whoever may send `exportable` (to `config`, or when making the key) and also holds
+`export` can take the key. The recommended key ceremony policy denies the `exportable`
+parameter; give the two export policies in [SECURITY.md](SECURITY.md) only to short-lived
+tokens, and watch the audit log for `export/`, `config`, and creates with `exportable`.
+Before an export, check that no audit device is set to `log_raw`: such a device writes
+the exported key in clear.
 
 ## Policies
 
