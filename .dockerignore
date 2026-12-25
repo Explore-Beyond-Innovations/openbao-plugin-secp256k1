@@ -1,0 +1,5 @@
+# Keep the build context to the sources: the binary must not depend on local state.
+.git
+dist
+test/live/node_modules
+test/live/.stack

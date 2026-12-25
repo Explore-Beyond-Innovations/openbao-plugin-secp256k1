@@ -1,5 +1,26 @@
 # Changelog
 
+## Explore-Beyond-Innovations fork (unreleased)
+
+Fork of `deltaDAO/openbao-plugin-secp256k1` at commit `6d94f5c`, maintained by
+Explore-Beyond-Innovations (Apache-2.0 §4(b) notice of modifications).
+
+**Added (no change to the plugin's behaviour or binary):**
+- CI on every pull request: unit tests, vulnerability scan, a build-twice hash comparison
+  (`make repro`), and a live job that runs the built binary in OpenBao 2.7.4 and signs
+  transactions for Anvil (`make live`, `test/live/`).
+- A weekly vulnerability scan and a release workflow that attaches the binary and its
+  sha256 to a tag.
+- `make up` / `make down`: the live stack left running, with its tokens written to a local
+  file, to try the plugin by hand. `make audit`: staticcheck and gosec, also a CI job.
+- A test used a deprecated curve call (`S256()`); it now uses `Params()`. Tests only.
+- Tests assert the exact fields of every response and that the stored private key appears
+  in none of them; the live checks assert the reason for each refusal, and run the
+  upgrade steps of `UPGRADING.md` with a plugin restart after each.
+- The release workflow refuses a tag that is not on `master` and runs the vulnerability
+  scan, the static analysis and the live job before it publishes.
+- `.dockerignore`, so the build does not depend on local files; `UPGRADING.md`.
+
 ## 1.0.0 (unreleased)
 
 Hardened fork of `pelipas/vault-plugin-secp256k1` (commit `777c140`), maintained by

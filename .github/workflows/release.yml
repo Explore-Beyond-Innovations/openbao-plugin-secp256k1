@@ -1,0 +1,35 @@
+name: release
+on:
+  push:
+    tags: ['v*']
+permissions:
+  contents: write
+jobs:
+  release:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - name: The tagged commit must be on master
+        run: sh scripts/on-master.sh "$GITHUB_SHA"
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+      - run: make test
+      - run: make vuln
+      - run: make audit
+      - run: make repro
+      - run: make build
+      - run: npm ci --ignore-scripts
+        working-directory: test/live
+      - name: Real OpenBao and Anvil
+        run: make live
+      - name: Publish the binary and its sha256
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          sha=$(cat dist/secp256k1.sha256)
+          gh release create "$TAG" dist/secp256k1 dist/secp256k1.sha256 --verify-tag --title "$TAG" \
+            --notes "linux/amd64 binary. Register it in OpenBao with sha256 \`$sha\`. Changes: see CHANGELOG.md."

@@ -39,7 +39,14 @@ make test     # gofmt, vet, unit tests
 make vuln     # govulncheck
 make build    # dist/secp256k1 and dist/secp256k1.sha256 (reproducible)
 make image    # init-container image that installs the checked binary
+make repro    # build twice with no cache, fail if the sha256 differs
+make live     # run the built binary in a real OpenBao and sign for Anvil (needs Node 20+)
+make up       # the same stack, left running to try by hand; `make down` removes it
+make audit    # staticcheck and gosec on the plugin's own code
 ```
+
+`make live` and `make up` need `make build` and `npm ci` in `test/live` first. Releases are tags: each one
+carries the binary and its sha256. Before an OpenBao upgrade, read [UPGRADING.md](UPGRADING.md).
 
 ## Install
 

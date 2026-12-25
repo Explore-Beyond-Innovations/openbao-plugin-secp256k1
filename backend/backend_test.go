@@ -16,8 +16,10 @@ package backend
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"math/big"
 	"strings"
 	"testing"
@@ -94,9 +96,7 @@ func TestGenerateListReadSign(t *testing.T) {
 	if err != nil || resp.Data["address"] != address {
 		t.Fatalf("read: %v %v", err, resp)
 	}
-	if _, leaked := resp.Data["privateKey"]; leaked {
-		t.Fatal("read returned a private key")
-	}
+	fields(t, "read", resp, "address", "publicKey")
 	pubHex := resp.Data["publicKey"].(string)
 	pubBytes, _ := hex.DecodeString("04" + pubHex)
 	pub, err := secp256k1.ParsePubKey(pubBytes)
@@ -116,13 +116,68 @@ func TestGenerateListReadSign(t *testing.T) {
 		t.Fatalf("recovered %s, want %s", got, address)
 	}
 	// EIP-2: s in the lower half of the curve order.
-	halfOrder := new(big.Int).Rsh(secp256k1.S256().N, 1)
+	halfOrder := new(big.Int).Rsh(secp256k1.Params().N, 1)
 	if new(big.Int).SetBytes(signature[32:64]).Cmp(halfOrder) > 0 {
 		t.Fatal("s is not normalised to the lower half")
 	}
 	// RFC 6979: the same digest gives the same signature.
 	if again := signDigest(t, b, s, address, digest); hex.EncodeToString(again) != hex.EncodeToString(signature) {
 		t.Fatal("signatures are not deterministic")
+	}
+}
+
+// fields asserts a response holds exactly these fields: an extra one could be a key under any name.
+func fields(t *testing.T, what string, resp *logical.Response, want ...string) {
+	t.Helper()
+	if resp == nil || len(resp.Data) != len(want) {
+		t.Fatalf("%s must return exactly %v, got %v", what, want, resp)
+	}
+	for _, name := range want {
+		if _, found := resp.Data[name]; !found {
+			t.Fatalf("%s must return exactly %v, got %v", what, want, resp.Data)
+		}
+	}
+}
+
+// No endpoint may return the private key, under any field name or in any message.
+func TestNoResponseHoldsThePrivateKey(t *testing.T) {
+	b, s := setup(t)
+	created, err := call(t, b, s, logical.UpdateOperation, "keys", nil)
+	if err != nil || created.IsError() {
+		t.Fatalf("create: %v %v", err, created)
+	}
+	fields(t, "create", created, "address")
+	address := created.Data["address"].(string)
+
+	entry, err := s.Get(context.Background(), keysPrefix+address)
+	if err != nil || entry == nil {
+		t.Fatalf("stored record: %v", err)
+	}
+	var stored key
+	if err := entry.DecodeJSON(&stored); err != nil || len(stored.PrivateKey) != 64 {
+		t.Fatalf("stored record: %v", err)
+	}
+	secretBytes, _ := hex.DecodeString(stored.PrivateKey)
+
+	listed, _ := call(t, b, s, logical.ListOperation, "keys", nil)
+	fields(t, "list", listed, "keys")
+	read, _ := call(t, b, s, logical.ReadOperation, "keys/"+address, nil)
+	fields(t, "read", read, "address", "publicKey")
+	digest := "0x" + strings.Repeat("ab", 32)
+	signed, _ := call(t, b, s, logical.UpdateOperation, "keys/"+address+"/sign", map[string]interface{}{"digest": digest})
+	fields(t, "sign", signed, "signature")
+	// Refusals too: an error message must not carry the key either.
+	badSign, _ := call(t, b, s, logical.UpdateOperation, "keys/"+address+"/sign", map[string]interface{}{"digest": "0x00"})
+	badCreate, _ := call(t, b, s, logical.UpdateOperation, "keys", map[string]interface{}{"privateKey": "x"})
+
+	for what, resp := range map[string]*logical.Response{"create": created, "list": listed, "read": read, "sign": signed, "refused sign": badSign, "refused create": badCreate} {
+		if resp == nil {
+			t.Fatalf("%s: no response", what)
+		}
+		text := strings.ToLower(fmt.Sprintf("%v", resp.Data))
+		if strings.Contains(text, stored.PrivateKey) || strings.Contains(fmt.Sprintf("%v", resp.Data), base64.StdEncoding.EncodeToString(secretBytes)) {
+			t.Fatalf("the %s response holds the private key", what)
+		}
 	}
 }
 
