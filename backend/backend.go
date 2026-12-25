@@ -18,6 +18,7 @@ package backend
 
 import (
 	"context"
+	"crypto/rsa"
 	"sync"
 
 	"github.com/openbao/openbao/sdk/v2/framework"
@@ -43,6 +44,7 @@ func Factory(ctx context.Context, conf *logical.BackendConfig) (logical.Backend,
 // Backend returns the backend.
 func Backend() *backend {
 	var b backend
+	b.newWrappingKey = generateWrappingKey
 	b.Backend = &framework.Backend{
 		Help:  backendHelp,
 		Paths: paths(&b),
@@ -60,4 +62,6 @@ type backend struct {
 	*framework.Backend
 	// Guards each read-change-write of a key record (create, rotate, config, delete).
 	lock sync.RWMutex
+	// A field so a test can slow it down.
+	newWrappingKey func() (*rsa.PrivateKey, error)
 }

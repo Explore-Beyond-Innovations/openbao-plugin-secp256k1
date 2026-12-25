@@ -30,6 +30,7 @@ import (
 	"hash"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/decred/dcrd/dcrec/secp256k1/v4"
 	"github.com/openbao/openbao/sdk/v2/logical"
@@ -341,5 +342,128 @@ func TestWrappingKey(t *testing.T) {
 		if err == nil && (resp == nil || !resp.IsError()) {
 			t.Fatalf("%s wrapping_key must be refused", op)
 		}
+	}
+}
+
+// A caller with no valid ciphertext must not learn which names are taken.
+func TestImportDoesNotRevealNames(t *testing.T) {
+	b, s := setup(t)
+	create(t, b, s, "taken")
+	stranger, err := rsa.GenerateKey(rand.Reader, wrappingKeyBits)
+	if err != nil {
+		t.Fatal(err)
+	}
+	encode := base64.StdEncoding.EncodeToString
+	for what, ciphertext := range map[string]string{
+		"random bytes":         encode(bytes.Repeat([]byte{3}, wrappedAESKeyLength+40)),
+		"another wrapping key": encode(wrapTo(t, &stranger.PublicKey, sha256.New(), unhex(t, knownKey))),
+		"a zero key":           wrap(t, b, s, make([]byte, 32)),
+		"a short key":          wrap(t, b, s, bytes.Repeat([]byte{7}, 31)),
+	} {
+		var answers []string
+		for _, name := range []string{"taken", "free"} {
+			resp, err := importRequest(t, b, s, name, map[string]interface{}{"ciphertext": ciphertext})
+			answers = append(answers, refused(t, what+" onto "+name, resp, err))
+		}
+		if answers[0] != answers[1] || strings.Contains(answers[0], "exists") {
+			t.Fatalf("%s: a taken name answers %q and a free one %q", what, answers[0], answers[1])
+		}
+	}
+}
+
+// Two first reads at once must agree on one wrapping key.
+func TestWrappingKeyFirstReadsAgree(t *testing.T) {
+	b, s := setup(t)
+	entered, both := make(chan struct{}, 2), make(chan struct{})
+	// Both requests are generating before either may store.
+	b.newWrappingKey = func() (*rsa.PrivateKey, error) {
+		entered <- struct{}{}
+		<-both
+		return generateWrappingKey()
+	}
+	answers := make(chan string, 2)
+	for range 2 {
+		go func() {
+			resp, err := b.HandleRequest(context.Background(), &logical.Request{Operation: logical.ReadOperation, Path: "wrapping_key", Storage: s})
+			if err != nil || resp == nil || resp.IsError() {
+				answers <- fmt.Sprintf("failed: %v", err)
+				return
+			}
+			answers <- resp.Data["public_key"].(string)
+		}()
+	}
+	for range 2 {
+		select {
+		case <-entered:
+		case <-time.After(10 * time.Second):
+			close(both)
+			t.Fatal("one first read made the other wait while it generated")
+		}
+	}
+	close(both)
+	first, second := <-answers, <-answers
+	if !strings.Contains(first, "PUBLIC KEY") || first != second {
+		t.Fatalf("two first reads gave different wrapping keys:\n%s\n%s", first, second)
+	}
+	if third := wrappingPublicKey(t, b, s); string(pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: mustPKIX(t, third)})) != first {
+		t.Fatal("a later read gives another wrapping key than the first reads")
+	}
+}
+
+func mustPKIX(t *testing.T, key *rsa.PublicKey) []byte {
+	t.Helper()
+	der, err := x509.MarshalPKIXPublicKey(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return der
+}
+
+// Making the wrapping key is slow; signing and creating must not wait for it.
+func TestWrappingKeyGenerationHoldsNothingUp(t *testing.T) {
+	b, s := setup(t)
+	create(t, b, s, "signer")
+	started, release := make(chan struct{}), make(chan struct{})
+	b.newWrappingKey = func() (*rsa.PrivateKey, error) {
+		close(started)
+		<-release
+		return generateWrappingKey()
+	}
+	read := make(chan error, 1)
+	go func() {
+		resp, err := b.HandleRequest(context.Background(), &logical.Request{Operation: logical.ReadOperation, Path: "wrapping_key", Storage: s})
+		if err == nil && (resp == nil || resp.IsError()) {
+			err = fmt.Errorf("wrapping_key was refused")
+		}
+		read <- err
+	}()
+	<-started
+
+	others := make(chan error, 1)
+	go func() {
+		digest := map[string]interface{}{"digest": "0x" + hex.EncodeToString(testDigest()), "version": 1}
+		for _, request := range []*logical.Request{
+			{Operation: logical.UpdateOperation, Path: "keys/signer/sign", Storage: s, Data: digest},
+			{Operation: logical.CreateOperation, Path: "keys/other", Storage: s},
+		} {
+			resp, err := b.HandleRequest(context.Background(), request)
+			if err != nil || resp == nil || resp.IsError() {
+				others <- fmt.Errorf("%s failed: %v", request.Path, err)
+				return
+			}
+		}
+		others <- nil
+	}()
+	select {
+	case err := <-others:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("sign or create waited for the wrapping key to be generated")
+	}
+	close(release)
+	if err := <-read; err != nil {
+		t.Fatal(err)
 	}
 }

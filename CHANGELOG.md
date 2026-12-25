@@ -41,6 +41,12 @@ Explore-Beyond-Innovations (Apache-2.0 §4(b) notice of modifications).
   key stays marked for good.
 - A key name may no longer end with a dash. OpenBao's path matching already refused such a
   name with a 404.
+- Import checks the ciphertext before the name, so a caller without a valid ciphertext
+  cannot tell a taken name from a free one.
+- The first read of the wrapping key generates it with no lock held, so signing does not
+  wait for it.
+- The documents say that an import ciphertext stays valid for the life of the mount and
+  must be destroyed with the other files of the recipe; the live job pins that behaviour.
 - New dependency, vendored: `github.com/tink-crypto/tink-go/v2` v2.6.0, of which only
   `kwp/subtle` (one file, standard library only) is compiled in.
 - The live job imports the published web3.js test key, sends from its address on Anvil,

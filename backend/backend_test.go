@@ -443,6 +443,8 @@ func TestUnsupportedRecordsAreRefusedAndLeftUntouched(t *testing.T) {
 	} {
 		b, s := setup(t)
 		ctx := context.Background()
+		// Import checks its ciphertext before the name, so this row needs a valid one.
+		ciphertext := wrap(t, b, s, unhex(t, knownKey))
 		if err := s.Put(ctx, &logical.StorageEntry{Key: keysPrefix + address, Value: []byte(stored)}); err != nil {
 			t.Fatal(err)
 		}
@@ -457,7 +459,7 @@ func TestUnsupportedRecordsAreRefusedAndLeftUntouched(t *testing.T) {
 			{logical.UpdateOperation, "keys/" + address + "/rotate", nil},
 			{logical.UpdateOperation, "keys/" + address + "/config", map[string]interface{}{"deletion_allowed": true}},
 			{logical.UpdateOperation, "keys/" + address + "/config", map[string]interface{}{"min_version": 1}},
-			{logical.UpdateOperation, "keys/" + address + "/import", map[string]interface{}{"ciphertext": "AAAA"}},
+			{logical.UpdateOperation, "keys/" + address + "/import", map[string]interface{}{"ciphertext": ciphertext}},
 			{logical.UpdateOperation, "keys/" + address, nil},
 			{logical.CreateOperation, "keys/" + address, nil},
 			{logical.DeleteOperation, "keys/" + address, nil},

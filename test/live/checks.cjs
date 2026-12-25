@@ -458,6 +458,12 @@ const randomDigest = () => `0x${crypto.randomBytes(32).toString('hex')}`;
     ok(again.status === 400 && errorsOf(again).includes('already exists'), `importing onto the existing name ${name} is refused (400)`);
   }
   ok((await readKey(IMPORTED)).versions['1'].address === KNOWN_ADDRESS && (await readKey(NAME)).versions['2'].address === addr2, 'the refused imports changed neither key');
+  // Without a valid ciphertext, the import-only token cannot tell a taken name from a free one.
+  const garbage = crypto.randomBytes(552).toString('base64');
+  const probes = [];
+  for (const name of [IMPORTED, NAME, 'evm-free-name']) probes.push(await importKey(name, garbage, importer));
+  ok(probes.every((r) => r.status === 400 && r.text === probes[0].text) && errorsOf(probes[0]).includes('could not be unwrapped'),
+    'a garbage ciphertext gets the same refusal for a taken name and a free one');
 
   const knownAccount = accountFor(KNOWN_ADDRESS, 1);
   // accountFor signs with the sign-only token's key name, so sign for the imported name here.
@@ -481,6 +487,11 @@ const randomDigest = () => `0x${crypto.randomBytes(32).toString('hex')}`;
   const afterImportRotate = await readKey(IMPORTED);
   ok(importedRotated.version === 2 && importedRotated.address !== KNOWN_ADDRESS && afterImportRotate.imported === true && afterImportRotate.versions['1'].imported === true && afterImportRotate.versions['2'].imported === false,
     'rotating an imported key generates version 2; the key stays marked imported and version 2 is not');
+
+  // Pinned, and documented in SECURITY.md: a ciphertext is not single-use. Whoever holds it and may import can import the key again.
+  const importedAgain = await importKey('evm-imported-again', importedCiphertext, importer);
+  ok(importedAgain.status === 200 && importedAgain.json.data.address === KNOWN_ADDRESS && importedAgain.json.data.version === 1,
+    'the same ciphertext imports the key again under a second name (documented: destroy the ciphertext)');
 
   // Nowhere on disk or in a log may the imported key be readable: hex, base64 or raw bytes.
   const holdsKnownKey = (buffer) => [KNOWN_KEY, Buffer.from(KNOWN_KEY.toString('hex')), Buffer.from(KNOWN_KEY.toString('hex').toUpperCase()), Buffer.from(KNOWN_KEY.toString('base64'))].some((needle) => buffer.includes(needle));

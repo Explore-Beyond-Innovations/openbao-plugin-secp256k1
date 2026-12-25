@@ -43,54 +43,75 @@ type wrappingKeyRecord struct {
 	PKCS8 []byte `json:"pkcs8"`
 }
 
-// wrappingKey returns the mount's wrapping key and makes it on first use. The caller holds
-// the write lock.
-func wrappingKey(ctx context.Context, storage logical.Storage) (*rsa.PrivateKey, error) {
+// storedWrappingKey returns the mount's wrapping key, or nil when none is stored yet. The
+// caller holds the lock.
+func storedWrappingKey(ctx context.Context, storage logical.Storage) (*rsa.PrivateKey, error) {
 	entry, err := storage.Get(ctx, wrappingKeyPath)
 	if err != nil {
 		return nil, fmt.Errorf("reading wrapping key: %w", err)
 	}
-	if entry != nil {
-		var record wrappingKeyRecord
-		if err := entry.DecodeJSON(&record); err != nil {
-			return nil, errors.New("decoding wrapping key: stored record is malformed")
-		}
-		parsed, err := x509.ParsePKCS8PrivateKey(record.PKCS8)
-		clear(record.PKCS8)
-		if err != nil {
-			return nil, errors.New("stored wrapping key is malformed")
-		}
-		key, isRSA := parsed.(*rsa.PrivateKey)
-		if !isRSA {
-			return nil, errors.New("stored wrapping key is malformed")
-		}
-		return key, nil
+	if entry == nil {
+		return nil, nil
+	}
+	var record wrappingKeyRecord
+	if err := entry.DecodeJSON(&record); err != nil {
+		return nil, errors.New("decoding wrapping key: stored record is malformed")
+	}
+	parsed, err := x509.ParsePKCS8PrivateKey(record.PKCS8)
+	clear(record.PKCS8)
+	if err != nil {
+		return nil, errors.New("stored wrapping key is malformed")
+	}
+	key, isRSA := parsed.(*rsa.PrivateKey)
+	if !isRSA {
+		return nil, errors.New("stored wrapping key is malformed")
+	}
+	return key, nil
+}
+
+func generateWrappingKey() (*rsa.PrivateKey, error) {
+	return rsa.GenerateKey(rand.Reader, wrappingKeyBits)
+}
+
+// wrappingKey returns the mount's wrapping key and makes it on first use. The caller holds
+// no lock: generating an RSA key is slow and must not hold up signing.
+func (b *backend) wrappingKey(ctx context.Context, storage logical.Storage) (*rsa.PrivateKey, error) {
+	b.lock.RLock()
+	key, err := storedWrappingKey(ctx, storage)
+	b.lock.RUnlock()
+	if err != nil || key != nil {
+		return key, err
 	}
 
-	key, err := rsa.GenerateKey(rand.Reader, wrappingKeyBits)
+	fresh, err := b.newWrappingKey()
 	if err != nil {
 		return nil, errors.New("generating wrapping key")
 	}
-	der, err := x509.MarshalPKCS8PrivateKey(key)
+	b.lock.Lock()
+	defer b.lock.Unlock()
+	// Another request may have stored one while this one was generating.
+	key, err = storedWrappingKey(ctx, storage)
+	if err != nil || key != nil {
+		return key, err
+	}
+	der, err := x509.MarshalPKCS8PrivateKey(fresh)
 	if err != nil {
 		return nil, errors.New("encoding wrapping key")
 	}
 	defer clear(der)
-	entry, err = logical.StorageEntryJSON(wrappingKeyPath, &wrappingKeyRecord{PKCS8: der})
+	entry, err := logical.StorageEntryJSON(wrappingKeyPath, &wrappingKeyRecord{PKCS8: der})
 	if err != nil {
 		return nil, errors.New("encoding wrapping key")
 	}
 	if err := storage.Put(ctx, entry); err != nil {
 		return nil, fmt.Errorf("storing wrapping key: %w", err)
 	}
-	return key, nil
+	return fresh, nil
 }
 
 // readWrappingKey returns the public half, as PEM, for a caller to wrap a key to.
 func (b *backend) readWrappingKey(ctx context.Context, req *logical.Request, _ *framework.FieldData) (*logical.Response, error) {
-	b.lock.Lock()
-	defer b.lock.Unlock()
-	key, err := wrappingKey(ctx, req.Storage)
+	key, err := b.wrappingKey(ctx, req.Storage)
 	if err != nil {
 		return nil, err
 	}
@@ -162,17 +183,9 @@ func (b *backend) importKey(ctx context.Context, req *logical.Request, data *fra
 		return badRequest("ciphertext must be base64")
 	}
 
-	b.lock.Lock()
-	defer b.lock.Unlock()
-	existing, err := load(ctx, req.Storage, name)
-	if err != nil {
-		return nil, err
-	}
-	if existing != nil {
-		return badRequest("key already exists: a key can only be imported under a new name")
-	}
-
-	wrapping, err := wrappingKey(ctx, req.Storage)
+	// The ciphertext is checked before the name, so a caller without a valid one gets the
+	// same answer for a taken name and a free one.
+	wrapping, err := b.wrappingKey(ctx, req.Storage)
 	if err != nil {
 		return nil, err
 	}
@@ -186,6 +199,16 @@ func (b *backend) importKey(ctx context.Context, req *logical.Request, data *fra
 		return badRequest("%s", err.Error())
 	}
 	defer priv.Zero()
+
+	b.lock.Lock()
+	defer b.lock.Unlock()
+	existing, err := load(ctx, req.Storage, name)
+	if err != nil {
+		return nil, err
+	}
+	if existing != nil {
+		return badRequest("key already exists: a key can only be imported under a new name")
+	}
 
 	version := versionFrom(priv, true)
 	record := &keyRecord{LatestVersion: 1, MinVersion: 1, Imported: true, Versions: map[int]*keyVersion{1: version}}

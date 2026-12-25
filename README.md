@@ -113,8 +113,15 @@ cat aes.enc key.enc | base64 | tr -d '\n' > ciphertext
 bao write secp/keys/<name>/import ciphertext=@ciphertext
 ```
 
-Check that the address in the answer is the one you expect, then destroy `key.bin` and
-`aes.bin`.
+Check that the address in the answer is the one you expect, then destroy every file the
+recipe made: `key.bin`, `aes.bin`, `aes.enc`, `key.enc` and `ciphertext`.
+
+- **The `ciphertext` file is as sensitive as the key.** It stays valid for as long as the
+  mount exists: anyone who has it and a token that may import can import the key again
+  under another name, also after you delete or retire the key.
+- Run the recipe on a machine that only you use, offline if you can. The `openssl enc`
+  line puts the one-time AES key on a command line, where other users of the same machine
+  can read it while the command runs.
 
 ## Policies
 

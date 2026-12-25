@@ -7,16 +7,25 @@ Report vulnerabilities privately through the repository's security advisories ("
 - Keys are generated inside OpenBao (`POST keys/<name>`) and stored in the plugin's storage,
   which OpenBao encrypts with its barrier key (AES-256-GCM) and seal-wraps where the seal
   supports it. One stored record holds every version of a name.
-- There is no API that returns a private key. A key that is deleted can only come back
-  from a raft snapshot taken before the delete.
+- There is no API that returns a private key. A key that is deleted can come back in two
+  ways: from a raft snapshot taken before the delete, or, for an imported key, from a
+  second import of its ciphertext.
 - A key can be imported once, as version 1 of a new name (`POST keys/<name>/import`). It
   must be wrapped to the mount's wrapping key (RSA-4096 OAEP with SHA-256, then AES-KWP),
   so it is never in a request in clear; a plain key is refused. An imported key is marked
   `imported: true` for good, because it has existed outside OpenBao and this plugin cannot
   vouch for where it has been. Prefer a key made inside OpenBao.
 - The wrapping key's private half is stored like the keys are and is never returned. It is
-  made on first use and is not rotated. A recorded import ciphertext is only as safe as
-  OpenBao's storage, which also holds the imported key itself.
+  made on first use and is not rotated.
+- **An import ciphertext stays valid for the life of the mount.** The plugin accepts the
+  same ciphertext again under any free name, also after the key it first made is deleted
+  or retired. For anyone who may import, the ciphertext is as sensitive as the key:
+  destroy it once the import is checked, and keep `import` away from every token that
+  does not need it. A ciphertext cannot be opened without the wrapping key's private
+  half, which never leaves OpenBao's storage.
+- A caller who may only import and has no valid ciphertext gets the same refusal for a
+  name that exists and one that does not. A caller with a valid ciphertext is told when
+  the name is taken.
 - A key has numbered versions. `rotate` adds a version; it does not change the old ones.
   **A new version is a new address.** Fund it and grant it its on-chain roles before the
   service switches to it. Then move the funds off the old address, and only then raise
