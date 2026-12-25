@@ -4,10 +4,27 @@ Report vulnerabilities privately through the repository's security advisories ("
 
 ## Security model
 
-- Keys are generated inside OpenBao (`POST keys`) and stored in the plugin's storage, which
-  OpenBao encrypts with its barrier key (AES-256-GCM) and seal-wraps where the seal supports it.
-- There is no API that returns or accepts a private key. Recovery of a lost key is not
-  possible; plan rotation instead (generate a new key, move funds, delete the old key).
+- Keys are generated inside OpenBao (`POST keys/<name>`) and stored in the plugin's storage,
+  which OpenBao encrypts with its barrier key (AES-256-GCM) and seal-wraps where the seal
+  supports it. One stored record holds every version of a name.
+- There is no API that returns or accepts a private key. A key that is deleted can only
+  come back from a raft snapshot taken before the delete.
+- A key has numbered versions. `rotate` adds a version; it does not change the old ones.
+  **A new version is a new address.** Fund it and grant it its on-chain roles before the
+  service switches to it. Then move the funds off the old address, and only then raise
+  `min_version`.
+- **Signing must name a version.** A request with no version is refused. A default of
+  "latest" would, after a rotation, sign with a key the caller did not expect while the
+  caller still used the old address. The caller should also check that the `address` in
+  the response is the one it expects.
+- `min_version` only goes up. A version below it is refused by this API from then on,
+  unless a raft snapshot taken before the change is restored. A restore brings back
+  whatever the snapshot held: the old `min_version`, the old `deletion_allowed`, and any
+  key deleted since. So guard snapshots as you guard the keys, and after a restore set
+  `min_version` again.
+  Its key stays in the stored record until the whole key is deleted.
+- A key cannot be deleted until `deletion_allowed` is set through `keys/<name>/config`.
+  Keep `config` and `delete` away from the signing service.
 - The plugin signs any 32-byte digest it is given. **Authorisation of *what* is signed is
   the caller's job:** give the `sign` path only to a service that computes the digest itself
   after its own policy check (e.g. the nautilus-mcp signer), never to end users.
@@ -17,12 +34,24 @@ Report vulnerabilities privately through the repository's security advisories ("
 
 ## Recommended policies
 
-Signing service (one key):
+Signing service (the relayer), one key:
 
 ```hcl
-path "secp/keys/0x<address>/sign" { capabilities = ["update"] }
-path "secp/keys/0x<address>"      { capabilities = ["read"] }
+path "secp/keys/<name>/sign" { capabilities = ["update"] }
+path "secp/keys/<name>"      { capabilities = ["read"] }
 ```
 
-Key ceremony (administrators, short-lived token): `create`/`update` and `list` on
-`secp/keys`, `delete` on `secp/keys/*`.
+This token can sign with that key and read its addresses. It cannot create, rotate,
+configure, delete or list keys, and it cannot use another key. Do not use a `*` in the
+signing service's paths: `secp/keys/*` would also match `rotate` and `config`.
+
+Key ceremony (administrators, short-lived token), per key:
+
+```hcl
+path "secp/keys"               { capabilities = ["list"] }
+path "secp/keys/<name>"        { capabilities = ["create", "read"] }
+path "secp/keys/<name>/rotate" { capabilities = ["update"] }
+path "secp/keys/<name>/config" { capabilities = ["update"] }
+```
+
+Add `delete` on `secp/keys/<name>` only for the session that retires a key.

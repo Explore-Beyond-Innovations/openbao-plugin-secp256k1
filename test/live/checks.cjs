@@ -29,9 +29,17 @@ async function bao(method, path, { token, body } = {}) {
     redirect: 'error',
   });
   const text = await res.text();
+  // No refusal from the plugin may hold 32 bytes of hex: a key, a digest or half a signature.
+  if (res.status >= 400 && path.startsWith(`${MOUNT}/`) && /[0-9a-fA-F]{64}/.test(text)) throw new Error(`FAILED: ${method} ${path}: the refusal holds 32 bytes of hex`);
   let json = null;
   try { json = text ? JSON.parse(text) : null; } catch { /* not JSON */ }
   return { status: res.status, json, text };
+}
+
+// For the raft snapshot, which is binary both ways.
+async function raw(method, path, { token, body } = {}) {
+  const res = await fetch(`${BAO}/v1/${path}`, { method, headers: { 'X-Vault-Token': token }, body, redirect: 'error' });
+  return { status: res.status, bytes: Buffer.from(await res.arrayBuffer()) };
 }
 
 async function must(method, path, opts) {
@@ -78,70 +86,136 @@ const randomDigest = () => `0x${crypto.randomBytes(32).toString('hex')}`;
   const mounted = await mount();
   ok(mounted.status < 300, `the plugin mounts at ${MOUNT}/ (${mounted.status} ${mounted.text})`);
 
-  // --- keys and a sign-only token ---------------------------------------------------
-  const key = (await must('POST', `${MOUNT}/keys`, { token: root })).data;
-  ok(onlyFields(key, 'address'), 'creating a key returns the address and nothing else');
-  const other = (await must('POST', `${MOUNT}/keys`, { token: root })).data;
-  const addr = key.address;
-  const read = (await must('GET', `${MOUNT}/keys/${addr}`, { token: root })).data;
-  ok(v.getAddress(`0x${v.keccak256(`0x${read.publicKey}`).slice(-40)}`) === v.getAddress(addr), 'the address is derived from the public key');
-  ok(onlyFields(read, 'address', 'publicKey'), 'reading a key returns the address and public key and nothing else');
-  const listed = (await must('LIST', `${MOUNT}/keys`, { token: root })).data;
-  ok(onlyFields(listed, 'keys') && JSON.stringify([...listed.keys].sort()) === JSON.stringify([addr, other.address].sort()), 'listing returns the key addresses and nothing else');
+  // --- keys: exact fields, so a leaked key under any field name fails -----------------
+  const NAME = 'evm-submitter';
+  const OTHER = 'evm-other';
+  const errorsOf = (r) => ((r.json && r.json.errors) || []).join(' | ');
+  const addressOf = (publicKey) => `0x${v.keccak256(`0x${publicKey}`).slice(-40)}`;
+  const VERSION_FIELDS = ['address', 'public_key', 'created_at'];
+  const READ_FIELDS = ['name', 'latest_version', 'min_version', 'deletion_allowed', 'versions'];
+  // Reads a key and checks the shape of the whole answer, each version entry included.
+  async function readKey(name = NAME, token = root) {
+    const data = (await must('GET', `${MOUNT}/keys/${name}`, { token })).data;
+    if (!onlyFields(data, ...READ_FIELDS)) throw new Error(`FAILED: read returned unexpected fields: ${Object.keys(data)}`);
+    for (const [number, version] of Object.entries(data.versions)) {
+      if (!onlyFields(version, ...VERSION_FIELDS)) throw new Error(`FAILED: read, version ${number}, returned unexpected fields: ${Object.keys(version)}`);
+      if (addressOf(version.public_key) !== version.address) throw new Error(`FAILED: version ${number}: the address is not derived from the public key`);
+      if (Number.isNaN(Date.parse(version.created_at))) throw new Error(`FAILED: version ${number}: created_at is not a time`);
+    }
+    return data;
+  }
 
-  const policy = `path "${MOUNT}/keys/${addr}/sign" { capabilities = ["update"] }\npath "${MOUNT}/keys/${addr}" { capabilities = ["read"] }\n`;
+  const key = (await must('POST', `${MOUNT}/keys/${NAME}`, { token: root })).data;
+  ok(onlyFields(key, 'name', 'version', 'address') && key.name === NAME && key.version === 1, 'creating a key returns the name, version 1 and the address, and nothing else');
+  await must('POST', `${MOUNT}/keys/${OTHER}`, { token: root });
+  const addr1 = key.address;
+  const read = await readKey();
+  ok(read.latest_version === 1 && read.min_version === 1 && read.deletion_allowed === false && Object.keys(read.versions).join() === '1' && read.versions['1'].address === addr1,
+    'reading a key returns its settings and, per version, the address, public key and creation time, and nothing else');
+  const listed = (await must('LIST', `${MOUNT}/keys`, { token: root })).data;
+  ok(onlyFields(listed, 'keys') && JSON.stringify([...listed.keys].sort()) === JSON.stringify([NAME, OTHER].sort()), 'listing returns the key names and nothing else');
+
+  // --- a sign-only token ------------------------------------------------------------
+  const policy = `path "${MOUNT}/keys/${NAME}/sign" { capabilities = ["update"] }\npath "${MOUNT}/keys/${NAME}" { capabilities = ["read"] }\n`;
   await must('PUT', 'sys/policies/acl/signer', { token: root, body: { policy } });
   const signer = (await must('POST', 'auth/token/create', { token: root, body: { policies: ['signer'], no_default_policy: true } })).auth.client_token;
 
-  async function signDigest(digest, token = signer, address = addr) {
-    const r = await bao('POST', `${MOUNT}/keys/${address}/sign`, { token, body: { digest } });
+  // Signs with one named version. The answer must be exactly {signature, version, address}.
+  async function signDigest(digest, version = 1, { token = signer, name = NAME } = {}) {
+    const r = await bao('POST', `${MOUNT}/keys/${name}/sign`, { token, body: { digest, version } });
     if (r.status !== 200) throw Object.assign(new Error(`sign: ${r.status} ${r.text}`), { status: r.status });
-    if (!onlyFields(r.json.data, 'signature')) throw new Error(`sign returned unexpected fields: ${Object.keys(r.json.data)}`);
+    if (!onlyFields(r.json.data, 'signature', 'version', 'address')) throw new Error(`FAILED: sign returned unexpected fields: ${Object.keys(r.json.data)}`);
+    if (r.json.data.version !== version) throw new Error(`FAILED: asked for version ${version}, signed with ${r.json.data.version}`);
     const s = r.json.data.signature;
     const yParity = parseInt(s.slice(130), 16);
-    return { r: `0x${s.slice(2, 66)}`, s: `0x${s.slice(66, 130)}`, yParity, v: 27n + BigInt(yParity) };
+    return { r: `0x${s.slice(2, 66)}`, s: `0x${s.slice(66, 130)}`, yParity, v: 27n + BigInt(yParity), address: r.json.data.address };
   }
+  const recovers = async (hash, sig) => (await v.recoverAddress({ hash, signature: sig })).toLowerCase();
   const statusOf = async (method, path, opts) => (await bao(method, path, opts)).status;
 
-  ok((await signDigest(randomDigest())).r.length === 66, 'the sign-only token signs with its key, and signing returns the signature and nothing else');
-  ok((await statusOf('GET', `${MOUNT}/keys/${addr}`, { token: signer })) === 200, 'the sign-only token reads its key');
   const digest = randomDigest();
-  ok((await statusOf('POST', `${MOUNT}/keys/${other.address}/sign`, { token: signer, body: { digest } })) === 403, 'sign-only token: another key is refused (403)');
-  ok((await statusOf('LIST', `${MOUNT}/keys`, { token: signer })) === 403, 'sign-only token: list is refused (403)');
-  ok((await statusOf('POST', `${MOUNT}/keys`, { token: signer })) === 403, 'sign-only token: create is refused (403)');
-  ok((await statusOf('DELETE', `${MOUNT}/keys/${addr}`, { token: signer })) === 403, 'sign-only token: delete is refused (403)');
-  ok((await statusOf('GET', 'sys/mounts', { token: signer })) === 403, 'sign-only token: system paths are refused (403)');
+  const first = await signDigest(digest);
+  ok(first.address === addr1 && (await recovers(digest, first)) === addr1, 'the sign-only token signs with version 1, and signing returns the signature, version and address and nothing else');
+  ok((await readKey(NAME, signer)).versions['1'].address === addr1, 'the sign-only token reads its key');
+  const denied = [
+    ['signing with another key', 'POST', `${MOUNT}/keys/${OTHER}/sign`, { digest, version: 1 }],
+    ['reading another key', 'GET', `${MOUNT}/keys/${OTHER}`],
+    ['list', 'LIST', `${MOUNT}/keys`],
+    ['creating a new name', 'POST', `${MOUNT}/keys/evm-new`],
+    ['creating over its own key', 'POST', `${MOUNT}/keys/${NAME}`],
+    ['rotate', 'POST', `${MOUNT}/keys/${NAME}/rotate`],
+    ['config (min_version)', 'POST', `${MOUNT}/keys/${NAME}/config`, { min_version: 1 }],
+    ['config (deletion_allowed)', 'POST', `${MOUNT}/keys/${NAME}/config`, { deletion_allowed: true }],
+    ['delete', 'DELETE', `${MOUNT}/keys/${NAME}`],
+    ['system paths', 'GET', 'sys/mounts'],
+  ];
+  for (const [what, method, path, body] of denied) {
+    const r = await bao(method, path, { token: signer, body });
+    ok(r.status === 403 && errorsOf(r).includes('permission denied'), `sign-only token: ${what} is refused (403)`);
+  }
+  const untouched = await readKey();
+  ok(untouched.latest_version === 1 && untouched.deletion_allowed === false && (await statusOf('GET', `${MOUNT}/keys/evm-new`, { token: root })) === 404,
+    'the refused requests changed nothing');
 
   // --- bad input --------------------------------------------------------------------
-  const signPath = `${MOUNT}/keys/${addr}/sign`;
+  const signPath = `${MOUNT}/keys/${NAME}/sign`;
+  const configPath = `${MOUNT}/keys/${NAME}/config`;
+  const secret = '11'.repeat(32);
   const bad = [
-    ['an import attempt', 'POST', `${MOUNT}/keys`, { privateKey: '11'.repeat(32) }, 'importing a key is not supported'],
-    ['a 31-byte digest', 'POST', signPath, { digest: `0x${'ab'.repeat(31)}` }, 'digest must be 32 bytes'],
-    ['a 33-byte digest', 'POST', signPath, { digest: `0x${'ab'.repeat(33)}` }, 'digest must be 32 bytes'],
-    ['a digest without 0x', 'POST', signPath, { digest: 'ab'.repeat(32) }, 'digest must be 32 bytes'],
-    ['an extra field', 'POST', signPath, { digest, chainId: '1' }, 'unexpected field'],
-    ['an upper-case address', 'POST', `${MOUNT}/keys/0x${addr.slice(2).toUpperCase()}/sign`, { digest }, 'address must be a lower-case'],
-    ['an unknown address', 'POST', `${MOUNT}/keys/0x${'0'.repeat(40)}/sign`, { digest }, 'key does not exist'],
+    ['an import attempt', 'POST', `${MOUNT}/keys/evm-import`, { private_key: secret }, 'unexpected field "private_key"'],
+    ['creating a name that exists', 'POST', `${MOUNT}/keys/${NAME}`, undefined, 'key already exists'],
+    ['an upper-case name', 'POST', `${MOUNT}/keys/Evm-Submitter`, undefined, 'key name must be'],
+    ['a name with a dot', 'POST', `${MOUNT}/keys/evm.submitter`, undefined, 'key name must be'],
+    ['a 31-byte digest', 'POST', signPath, { digest: `0x${'ab'.repeat(31)}`, version: 1 }, 'digest must be 32 bytes'],
+    ['a 33-byte digest', 'POST', signPath, { digest: `0x${'ab'.repeat(33)}`, version: 1 }, 'digest must be 32 bytes'],
+    ['a digest without 0x', 'POST', signPath, { digest: 'ab'.repeat(32), version: 1 }, 'digest must be 32 bytes'],
+    ['an extra field', 'POST', signPath, { digest, version: 1, chainId: '1' }, 'unexpected field "chainId"'],
+    ['signing with no version', 'POST', signPath, { digest }, 'version is required'],
+    ['a version that is not a number ("abc")', 'POST', signPath, { digest, version: 'abc' }, 'field "version"'],
+    ['a version of true', 'POST', signPath, { digest, version: true }, 'version must be a whole number'],
+    ['a version of 1.5', 'POST', signPath, { digest, version: 1.5 }, 'version must be a whole number'],
+    ['a version of "1.0"', 'POST', signPath, { digest, version: '1.0' }, 'field "version"'],
+    ['version 0', 'POST', signPath, { digest, version: 0 }, 'version must be 1 or more'],
+    ['a version that does not exist yet', 'POST', signPath, { digest, version: 2 }, 'version 2 does not exist'],
+    ['signing under an upper-case name', 'POST', `${MOUNT}/keys/EVM-SUBMITTER/sign`, { digest, version: 1 }, 'key name must be'],
+    ['signing with an unknown key', 'POST', `${MOUNT}/keys/missing/sign`, { digest, version: 1 }, 'key does not exist'],
+    ['rotate with a field', 'POST', `${MOUNT}/keys/${NAME}/rotate`, { private_key: secret }, 'rotate takes no input'],
+    ['rotating an unknown key', 'POST', `${MOUNT}/keys/missing/rotate`, undefined, 'key does not exist'],
+    ['config with an unknown field', 'POST', configPath, { min_version: 1, exportable: true }, 'unexpected field "exportable"'],
+    ['config with no field', 'POST', configPath, {}, 'give min_version or deletion_allowed'],
+    ['a min_version above the latest version', 'POST', configPath, { min_version: 2 }, 'cannot be above the latest version'],
+    ['a min_version of 0', 'POST', configPath, { min_version: 0 }, 'min_version can only go up'],
+    ['a min_version of true', 'POST', configPath, { min_version: true }, 'min_version must be a whole number'],
+    ['a deletion_allowed of 1', 'POST', configPath, { deletion_allowed: 1 }, 'deletion_allowed must be true or false'],
+    ['a deletion_allowed of "TRUE"', 'POST', configPath, { deletion_allowed: 'TRUE' }, 'deletion_allowed must be true or false'],
+    ['deleting a key without deletion_allowed', 'DELETE', `${MOUNT}/keys/${NAME}`, undefined, 'deletion is not allowed'],
   ];
   // The reason is checked too: a row must not pass because of some other refusal.
   for (const [what, method, path, body, reason] of bad) {
     const r = await bao(method, path, { token: root, body });
-    ok(r.status === 400 && r.text.includes(reason), `${what} is refused (400, "${reason}")`);
+    if (r.status !== 400 || !errorsOf(r).includes(reason)) throw new Error(`FAILED: ${what} must be refused with 400 and '${reason}', got ${r.status} '${errorsOf(r)}'`);
+    ok(true, `${what} is refused (400, '${reason}')`);
+    if (r.text.includes(secret)) throw new Error(`FAILED: ${what}: the refusal echoes the key`);
   }
-  ok(!(await bao('POST', `${MOUNT}/keys`, { token: root, body: { privateKey: '11'.repeat(32) } })).text.includes('11'.repeat(32)), 'a refused import does not echo the key');
-  for (const path of [`export/accounts/${addr}`, `export/${addr}`, `accounts/${addr}/sign`]) {
+  ok((await statusOf('GET', `${MOUNT}/keys/evm-import`, { token: root })) === 404, 'a refused import creates nothing and does not echo the key');
+  ok((await statusOf('POST', `${MOUNT}/keys`, { token: root })) === 405, 'creating a key with no name is not supported (405)');
+  for (const path of [`export/accounts/${NAME}`, `export/${NAME}`, `export/${NAME}/1`, `accounts/${NAME}/sign`, `keys/${NAME}/export`]) {
     ok((await statusOf('GET', `${MOUNT}/${path}`, { token: root })) === 404, `${path} does not exist (404)`);
   }
+  const afterBad = await readKey();
+  ok(afterBad.latest_version === 1 && afterBad.min_version === 1 && afterBad.deletion_allowed === false && afterBad.versions['1'].address === addr1, 'the refused requests left the key as it was');
 
   // --- transactions on Anvil, through viem ------------------------------------------
-  const account = toAccount({
-    address: v.getAddress(addr),
-    async signMessage({ message }) { return v.serializeSignature(await signDigest(v.hashMessage(message))); },
+  // One viem account per key version: it signs with that version and no other.
+  const accountFor = (address, version) => toAccount({
+    address: v.getAddress(address),
+    async signMessage({ message }) { return v.serializeSignature(await signDigest(v.hashMessage(message), version)); },
     async signTransaction(tx, { serializer = v.serializeTransaction } = {}) {
-      return serializer(tx, await signDigest(v.keccak256(serializer(tx))));
+      return serializer(tx, await signDigest(v.keccak256(serializer(tx)), version));
     },
-    async signTypedData(td) { return v.serializeSignature(await signDigest(v.hashTypedData(td))); },
+    async signTypedData(td) { return v.serializeSignature(await signDigest(v.hashTypedData(td), version)); },
   });
+  const account = accountFor(addr1, 1);
   const transport = v.http(RPC);
   const pub = v.createPublicClient({ chain: anvil, transport });
   const wallet = v.createWalletClient({ account, chain: anvil, transport });
@@ -154,7 +228,7 @@ const randomDigest = () => `0x${crypto.randomBytes(32).toString('hex')}`;
     const hash = await wallet.sendTransaction({ to: dead, value: v.parseEther('0.1'), type });
     const receipt = await pub.waitForTransactionReceipt({ hash });
     const tx = await pub.getTransaction({ hash });
-    ok(receipt.status === 'success' && v.getAddress(tx.from) === account.address && tx.type === type, `Anvil accepts a ${type} transfer from the key's address`);
+    ok(receipt.status === 'success' && v.getAddress(tx.from) === account.address && tx.type === type, `Anvil accepts a ${type} transfer signed with version 1, from version 1's address`);
   }
   // A tiny contract whose code returns 42.
   const deployHash = await wallet.sendTransaction({ data: '0x600a600c600039600a6000f3602a60005260206000f3' });
@@ -168,29 +242,57 @@ const randomDigest = () => `0x${crypto.randomBytes(32).toString('hex')}`;
   const typed = { domain: { name: 'T', version: '1', chainId: anvil.id }, types: { M: [{ name: 'x', type: 'uint256' }] }, primaryType: 'M', message: { x: 7n } };
   ok(await v.verifyTypedData({ address: account.address, ...typed, signature: await account.signTypedData(typed) }), 'signTypedData verifies');
 
+  // --- rotate: a new version is a new address ---------------------------------------
+  const rotated = (await must('POST', `${MOUNT}/keys/${NAME}/rotate`, { token: root })).data;
+  ok(onlyFields(rotated, 'name', 'version', 'address') && rotated.name === NAME && rotated.version === 2 && rotated.address !== addr1, 'rotate returns the name, version 2 and a new address, and nothing else');
+  const addr2 = rotated.address;
+  const both = await readKey();
+  ok(both.latest_version === 2 && both.min_version === 1 && Object.keys(both.versions).sort().join() === '1,2' && both.versions['1'].address === addr1 && both.versions['2'].address === addr2,
+    'after a rotate the key shows both versions, each with its own address');
+  const [sig1, sig2] = [await signDigest(digest, 1), await signDigest(digest, 2)];
+  ok(sig1.address === addr1 && (await recovers(digest, sig1)) === addr1 && sig1.r === first.r && sig1.s === first.s, "after a rotate, signing with version 1 recovers to version 1's address");
+  ok(sig2.address === addr2 && (await recovers(digest, sig2)) === addr2, "after a rotate, signing with version 2 recovers to version 2's address");
+  const noVersion = await bao('POST', signPath, { token: signer, body: { digest } });
+  ok(noVersion.status === 400 && errorsOf(noVersion).includes('version is required'), 'after a rotate, signing with no version is still refused (400): there is no default version');
+  const tooNew = await bao('POST', signPath, { token: signer, body: { digest, version: 3 } });
+  ok(tooNew.status === 400 && errorsOf(tooNew).includes('version 3 does not exist'), 'a version above the latest is refused (400)');
+
+  const account2 = accountFor(addr2, 2);
+  const wallet2 = v.createWalletClient({ account: account2, chain: anvil, transport });
+  ok((await pub.getBalance({ address: account2.address })) === 0n, "the new version's address starts with no funds");
+  await test.setBalance({ address: account2.address, value: v.parseEther('5') });
+  const hash2 = await wallet2.sendTransaction({ to: dead, value: v.parseEther('0.1') });
+  const receipt2 = await pub.waitForTransactionReceipt({ hash: hash2 });
+  const tx2 = await pub.getTransaction({ hash: hash2 });
+  ok(receipt2.status === 'success' && v.getAddress(tx2.from) === account2.address && tx2.from.toLowerCase() !== addr1, "once funded, Anvil accepts a transfer signed with version 2, from version 2's address");
+  const hash1 = await wallet.sendTransaction({ to: dead, value: v.parseEther('0.1') });
+  const receipt1 = await pub.waitForTransactionReceipt({ hash: hash1 });
+  ok(receipt1.status === 'success' && v.getAddress((await pub.getTransaction({ hash: hash1 })).from) === account.address, "after the rotate, version 1 still sends from version 1's address");
+
   // --- signatures -------------------------------------------------------------------
   const digests = Array.from({ length: 100 }, randomDigest);
   digests.push(`0x${'00'.repeat(32)}`, `0x${'ff'.repeat(32)}`, `0x${CURVE_ORDER.toString(16)}`);
   let wrongSigner = 0;
   let highS = 0;
-  for (const d of digests) {
-    const sig = await signDigest(d);
+  for (const [i, d] of digests.entries()) {
+    const version = 1 + (i % 2);
+    const sig = await signDigest(d, version);
     if (BigInt(sig.s) > CURVE_ORDER / 2n) highS++;
-    if ((await v.recoverAddress({ hash: d, signature: sig })) !== account.address) wrongSigner++;
+    if ((await recovers(d, sig)) !== (version === 1 ? addr1 : addr2) || sig.address !== (version === 1 ? addr1 : addr2)) wrongSigner++;
   }
-  ok(wrongSigner === 0, `${digests.length} digests all recover to the key's address`);
+  ok(wrongSigner === 0, `${digests.length} digests, half per version, all recover to that version's address`);
   ok(highS === 0, 'no signature has a high S value');
-  const [first, second] = [await signDigest(digest), await signDigest(digest)];
+  const second = await signDigest(digest);
   ok(first.r === second.r && first.s === second.s, 'the same digest gives the same signature (RFC 6979)');
-  const parallel = await Promise.all(Array.from({ length: 50 }, async () => {
+  const parallel = await Promise.all(Array.from({ length: 50 }, async (_, i) => {
     const d = randomDigest();
-    return v.recoverAddress({ hash: d, signature: await signDigest(d) });
+    return (await recovers(d, await signDigest(d, 1 + (i % 2)))) === (i % 2 ? addr2 : addr1);
   }));
-  ok(parallel.every((a) => a === account.address), '50 signatures at once are all correct');
+  ok(parallel.every(Boolean), '50 signatures at once are all correct');
 
   // --- audit log --------------------------------------------------------------------
   const audit = execFileSync('docker', ['exec', CONTAINER, 'cat', '/openbao/logs/audit.log'], { encoding: 'utf8', maxBuffer: 256 * 1024 * 1024 });
-  ok(audit.includes(`${MOUNT}/keys/${addr}/sign`), 'the audit log records signing by key path');
+  ok(audit.includes(`${MOUNT}/keys/${NAME}/sign`), 'the audit log records signing by key path');
   ok(!audit.includes(digest.slice(2)), 'the audit log does not hold a digest in clear');
   ok(!audit.includes(first.r.slice(2)) && !audit.includes(first.s.slice(2)), 'the audit log does not hold a signature in clear');
 
@@ -220,11 +322,66 @@ const randomDigest = () => `0x${crypto.randomBytes(32).toString('hex')}`;
   await waitFor('the key to sign again', async () => { after = await signDigest(digest); return true; });
   ok(after.r === first.r && after.s === first.s, 'after unseal the same key signs again');
 
+  // --- restart: the key is on disk, not only in memory -------------------------------
+  // Both versions must come back with the same addresses and the same signatures.
+  const sameKey = async () => {
+    const now = await readKey();
+    const [a, b] = [await signDigest(digest, 1), await signDigest(digest, 2)];
+    return now.latest_version === 2 && now.versions['1'].address === addr1 && now.versions['2'].address === addr2
+      && a.address === addr1 && a.r === sig1.r && a.s === sig1.s && b.address === addr2 && b.r === sig2.r && b.s === sig2.s;
+  };
+  execFileSync('docker', ['restart', CONTAINER], { encoding: 'utf8' });
+  await waitFor('OpenBao to listen after the restart', async () => (await bao('GET', 'sys/seal-status')).json.sealed === true);
+  await unseal();
+  await waitFor('OpenBao to become active after the restart', active);
+  await waitFor('the key to sign after the restart', async () => { await signDigest(digest); return true; });
+  ok(await sameKey(), 'after a container restart both versions have the same addresses and give the same signatures');
+
+  // --- raft snapshot: a deleted key comes back ---------------------------------------
+  const snapshot = await raw('GET', 'sys/storage/raft/snapshot', { token: root });
+  ok(snapshot.status === 200 && snapshot.bytes.length > 0, 'a raft snapshot is taken');
+  // Retire version 1 after the snapshot: the restore below must bring it back, as the documents say.
+  await must('POST', configPath, { token: root, body: { min_version: 2 } });
+  const retiredAfterSnapshot = await bao('POST', signPath, { token: signer, body: { digest, version: 1 } });
+  ok(retiredAfterSnapshot.status === 400 && errorsOf(retiredAfterSnapshot).includes('version 1 is retired'), 'version 1, retired after the snapshot, is refused (400)');
+  const allowed = (await must('POST', configPath, { token: root, body: { deletion_allowed: true } })).data;
+  ok(onlyFields(allowed, 'name', 'min_version', 'deletion_allowed') && allowed.name === NAME && allowed.min_version === 2 && allowed.deletion_allowed === true, 'config returns the name, min_version and deletion_allowed, and nothing else');
+  ok((await statusOf('DELETE', `${MOUNT}/keys/${NAME}`, { token: root })) === 204, 'with deletion_allowed set, the key is deleted');
+  const gone = await bao('POST', signPath, { token: signer, body: { digest, version: 1 } });
+  ok((await statusOf('GET', `${MOUNT}/keys/${NAME}`, { token: root })) === 404 && gone.status === 400 && errorsOf(gone).includes('key does not exist'), 'the deleted key cannot be read or signed with');
+  const restored = await raw('POST', 'sys/storage/raft/snapshot-force', { token: root, body: snapshot.bytes });
+  ok(restored.status < 300, `the snapshot is restored (${restored.status})`);
+  await waitFor('OpenBao to answer after the restore', async () => {
+    const status = (await bao('GET', 'sys/seal-status')).json;
+    if (status.sealed) await unseal();
+    return (await active()) && (await statusOf('GET', `${MOUNT}/keys/${NAME}`, { token: root })) === 200;
+  });
+  await waitFor('the key to sign after the restore', async () => { await signDigest(digest); return true; });
+  ok((await sameKey()) && (await readKey()).deletion_allowed === false, 'after the restore both versions are back, sign the same, and deletion is off again');
+  const unretired = await signDigest(digest, 1);
+  ok((await readKey()).min_version === 1 && unretired.r === sig1.r && unretired.s === sig1.s, 'after the restore min_version is 1 again and version 1, retired after the snapshot, signs again');
+
+  // --- min_version: retiring a version is for good -----------------------------------
+  const retire = (min_version) => bao('POST', configPath, { token: root, body: { min_version } });
+  const raised = await retire(2);
+  ok(raised.status === 200 && onlyFields(raised.json.data, 'name', 'min_version', 'deletion_allowed') && raised.json.data.min_version === 2, 'min_version is raised to 2');
+  const retired = await bao('POST', signPath, { token: signer, body: { digest, version: 1 } });
+  ok(retired.status === 400 && errorsOf(retired).includes('version 1 is retired'), 'a version below min_version is refused (400)');
+  const live2 = await signDigest(digest, 2);
+  ok(live2.r === sig2.r && live2.s === sig2.s && live2.address === addr2, 'version 2 still signs');
+  for (const lower of [1, 0]) {
+    const r = await retire(lower);
+    ok(r.status === 400 && errorsOf(r).includes('min_version can only go up'), `lowering min_version to ${lower} is refused (400)`);
+  }
+  const stillRetired = await bao('POST', signPath, { token: signer, body: { digest, version: 1 } });
+  const finalRead = await readKey();
+  ok(stillRetired.status === 400 && finalRead.min_version === 2 && Object.keys(finalRead.versions).join() === '2' && finalRead.versions['2'].address === addr2, 'version 1 stays retired and is no longer shown');
+
   // "make up": leave what a person needs to try the running stack by hand.
   if (process.env.KEEP_STACK) {
     const dir = path.join(__dirname, '.stack');
     fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-    const env = { BAO_ADDR: BAO, ANVIL_RPC: RPC, ROOT_TOKEN: root, UNSEAL_KEY: unsealKey, SIGNER_TOKEN: signer, KEY_ADDRESS: addr, BAO_CONTAINER: CONTAINER };
+    const env = { BAO_ADDR: BAO, ANVIL_RPC: RPC, ROOT_TOKEN: root, UNSEAL_KEY: unsealKey, SIGNER_TOKEN: signer, KEY_NAME: NAME, KEY_VERSION: 2, KEY_ADDRESS: addr2, BAO_CONTAINER: CONTAINER };
     fs.writeFileSync(path.join(dir, 'stack.env'), Object.entries(env).map(([k, val]) => `${k}='${val}'\n`).join(''), { mode: 0o600 });
   }
 

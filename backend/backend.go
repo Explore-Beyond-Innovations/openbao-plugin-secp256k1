@@ -18,6 +18,7 @@ package backend
 
 import (
 	"context"
+	"sync"
 
 	"github.com/openbao/openbao/sdk/v2/framework"
 	"github.com/openbao/openbao/sdk/v2/logical"
@@ -25,8 +26,9 @@ import (
 
 const backendHelp = `
 The secp256k1 secrets engine generates secp256k1 keys inside OpenBao and signs 32-byte
-digests with them. Private keys are never returned, and keys cannot be imported or
-exported: there is no API for either.
+digests with them. A key has a name and numbered versions; each version has its own
+address, and signing must name the version. Private keys are never returned, and keys
+cannot be imported or exported: there is no API for either.
 `
 
 // Factory returns the backend.
@@ -56,4 +58,6 @@ func Backend() *backend {
 
 type backend struct {
 	*framework.Backend
+	// Guards each read-change-write of a key record (create, rotate, config, delete).
+	lock sync.RWMutex
 }

@@ -76,9 +76,9 @@ if [ "$mode" = up ]; then
   cat <<MSG
 
 The stack is running. OpenBao: http://127.0.0.1:$BAO_PORT   Anvil: http://127.0.0.1:$ANVIL_PORT
-Tokens and the key's address: test/live/.stack/stack.env (local test values only)
+Tokens, the key name and its live version: test/live/.stack/stack.env (local test values only)
   . test/live/.stack/stack.env
-  curl -s -H "X-Vault-Token: \$ROOT_TOKEN" "\$BAO_ADDR/v1/secp/keys/\$KEY_ADDRESS"
+  curl -s -H "X-Vault-Token: \$ROOT_TOKEN" "\$BAO_ADDR/v1/secp/keys/\$KEY_NAME"
   docker exec $id-bao cat /openbao/logs/audit.log
 Stop it with: make down
 MSG
