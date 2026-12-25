@@ -2,8 +2,9 @@
 
 An OpenBao secrets engine that generates secp256k1 (Ethereum) keys **inside OpenBao** and
 signs 32-byte digests with them. A key has a name and numbered versions; each version has
-its own address. Private keys are never returned. An existing key can be imported once,
-wrapped, as version 1 of a new name; there is no export.
+its own address. An existing key can be imported once, wrapped, as version 1 of a new
+name. A private key is returned only by the export path, and only for a key whose
+`exportable` flag has been turned on; it is off by default.
 
 This is the Explore-Beyond-Innovations fork of deltaDAO's plugin, itself a hardened fork of
 [pelipas/vault-plugin-secp256k1](https://github.com/pelipas/vault-plugin-secp256k1), which is
@@ -22,14 +23,15 @@ Mounted at `secp/` in the examples.
 | Method | Path | Body | Response |
 | --- | --- | --- | --- |
 | `LIST` | `secp/keys` | | `{keys: [name, …]}` |
-| `POST` | `secp/keys/<name>` | none (any field is refused) | `{name, version: 1, address}` |
-| `GET` | `secp/keys/<name>` | | `{name, latest_version, min_version, deletion_allowed, versions}` |
+| `POST` | `secp/keys/<name>` | none, or `{exportable}` (any other field is refused) | `{name, version: 1, address}` |
+| `GET` | `secp/keys/<name>` | | `{name, latest_version, min_version, deletion_allowed, imported, exportable, versions}` |
 | `DELETE` | `secp/keys/<name>` | | refused unless `deletion_allowed` is true |
 | `POST` | `secp/keys/<name>/rotate` | none (any field is refused) | `{name, version, address}` |
-| `POST` | `secp/keys/<name>/config` | `{min_version, deletion_allowed}` (one or both) | `{name, min_version, deletion_allowed}` |
+| `POST` | `secp/keys/<name>/config` | `{min_version, deletion_allowed, exportable}` (at least one) | `{name, min_version, deletion_allowed, exportable}` |
 | `POST` | `secp/keys/<name>/sign` | `{digest: "0x<64 hex>", version: n}` | `{signature: "0x<r‖s‖v>", version, address}` |
 | `GET` | `secp/wrapping_key` | | `{public_key: "<PEM>"}` |
 | `POST` | `secp/keys/<name>/import` | `{ciphertext: "<base64>"}` | `{name, version: 1, address}` |
+| `GET` | `secp/export/<name>/<version>` | | `{name, version, address, private_key: "0x<64 hex>"}` |
 
 - A name is 1 to 64 lower-case letters, digits and dashes, and starts and ends with a letter
   or digit.
@@ -125,6 +127,33 @@ recipe made: `key.bin`, `aes.bin`, `aes.enc`, `key.enc` and `ciphertext`.
   line puts the one-time AES key on a command line, where other users of the same machine
   can read it while the command runs.
 
+## Exporting a key
+
+Export hands a private key out of OpenBao. It works as in the built-in Transit engine:
+
+- `exportable` is false unless it is given when the key is made. An administrator turns it
+  on with `config`. **Once on, it cannot be turned off**: a request to do so is refused.
+- `GET secp/export/<name>/<version>` returns that version's private key and its address.
+  It is refused while `exportable` is false, and for a retired version. The version is
+  written plainly: `1`, not `01`.
+- Export is its own path, so it needs its own policy line, one per version. The signing
+  service gets neither `config` nor `export`.
+- `GET secp/keys/<name>` shows `exportable`: a key that reads true may exist outside
+  OpenBao. A key that reads false may too, after a snapshot restore or a rollback of the
+  plugin; see [SECURITY.md](SECURITY.md).
+
+```sh
+bao write secp/keys/<name>/config exportable=true
+bao read secp/export/<name>/1
+```
+
+Whoever may send `exportable` (to `config`, or when making the key) and also holds
+`export` can take the key. The recommended key ceremony policy denies the `exportable`
+parameter; give the two export policies in [SECURITY.md](SECURITY.md) only to short-lived
+tokens, and watch the audit log for `export/`, `config`, and creates with `exportable`.
+Before an export, check that no audit device is set to `log_raw`: such a device writes
+the exported key in clear.
+
 ## Policies
 
 A signing service gets one key and nothing else:
@@ -134,7 +163,7 @@ path "secp/keys/evm-submitter/sign" { capabilities = ["update"] }
 path "secp/keys/evm-submitter"      { capabilities = ["read"] }
 ```
 
-With this policy it cannot create, import, rotate, configure, delete or list keys. See
+With this policy it cannot create, import, export, rotate, configure, delete or list keys. See
 [SECURITY.md](SECURITY.md) for the administrator policy.
 
 ## License

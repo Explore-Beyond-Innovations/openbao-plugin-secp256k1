@@ -86,7 +86,19 @@ func noPrivateKey(t *testing.T, s logical.Storage, op logical.Operation, path st
 	}
 	raw := string(encoded) + fmt.Sprintf(" %+v %v", resp, err)
 	text := strings.ToLower(raw)
+	// An export may hold the one version it was asked for, and no other.
+	asked := ""
+	if parts := strings.Split(path, "/"); op == logical.ReadOperation && len(parts) == 3 && parts[0] == "export" {
+		if record, _ := load(context.Background(), s, parts[1]); record != nil {
+			if number, valid := wholeNumber(parts[2]); valid && record.Versions[number] != nil {
+				asked = record.Versions[number].PrivateKey
+			}
+		}
+	}
 	for _, key := range storedPrivateKeys(t, s) {
+		if key == asked {
+			continue
+		}
 		keyBytes, _ := hex.DecodeString(key)
 		if strings.Contains(text, key) || strings.Contains(raw, base64.StdEncoding.EncodeToString(keyBytes)) {
 			t.Fatalf("%s %s: the response holds a private key", op, path)
@@ -159,7 +171,7 @@ func read(t *testing.T, b *backend, s logical.Storage, name string) map[string]i
 	t.Helper()
 	resp, err := call(t, b, s, logical.ReadOperation, "keys/"+name, nil)
 	data := succeeded(t, "read", resp, err)
-	exactFields(t, "read", data, "name", "latest_version", "min_version", "deletion_allowed", "imported", "versions")
+	exactFields(t, "read", data, "name", "latest_version", "min_version", "deletion_allowed", "imported", "exportable", "versions")
 	for number, version := range data["versions"].(map[string]interface{}) {
 		exactFields(t, "read, version "+number, version.(map[string]interface{}), "address", "public_key", "created_at", "imported")
 	}
@@ -313,7 +325,7 @@ func TestMinVersionRetiresOlderVersionsForGood(t *testing.T) {
 
 	resp, err = config(t, b, s, "k", map[string]interface{}{"min_version": 2})
 	configured := succeeded(t, "raising min_version", resp, err)
-	exactFields(t, "config", configured, "name", "min_version", "deletion_allowed")
+	exactFields(t, "config", configured, "name", "min_version", "deletion_allowed", "exportable")
 	if configured["min_version"] != 2 || configured["deletion_allowed"] != false || configured["name"] != "k" {
 		t.Fatalf("config: %v", configured)
 	}
@@ -460,6 +472,7 @@ func TestUnsupportedRecordsAreRefusedAndLeftUntouched(t *testing.T) {
 			{logical.UpdateOperation, "keys/" + address + "/config", map[string]interface{}{"deletion_allowed": true}},
 			{logical.UpdateOperation, "keys/" + address + "/config", map[string]interface{}{"min_version": 1}},
 			{logical.UpdateOperation, "keys/" + address + "/import", map[string]interface{}{"ciphertext": ciphertext}},
+			{logical.ReadOperation, "export/" + address + "/1", nil},
 			{logical.UpdateOperation, "keys/" + address, nil},
 			{logical.CreateOperation, "keys/" + address, nil},
 			{logical.DeleteOperation, "keys/" + address, nil},
@@ -501,7 +514,7 @@ func TestUnknownFieldsAreRefused(t *testing.T) {
 	if msg := refused(t, "rotate with a field", resp, err); strings.Contains(msg, secret) {
 		t.Fatal("error message echoes the key")
 	}
-	resp, err = config(t, b, s, "k", map[string]interface{}{"min_version": 1, "exportable": true})
+	resp, err = config(t, b, s, "k", map[string]interface{}{"min_version": 1, "chainId": true})
 	refused(t, "config with an unknown field", resp, err)
 	resp, err = config(t, b, s, "k", map[string]interface{}{})
 	refused(t, "config with no field", resp, err)
@@ -515,8 +528,8 @@ func TestUnknownFieldsAreRefused(t *testing.T) {
 func TestRemovedEndpointsAreGone(t *testing.T) {
 	b, s := setup(t)
 	create(t, b, s, "k")
-	// The upstream plugins' endpoints: key export, transaction building, raw signing, unnamed create.
-	for _, path := range []string{"export/accounts/k", "export/k/1", "accounts/k/sign", "accounts/k/signRaw", "accounts"} {
+	// The upstream plugins' endpoints: transaction building, raw signing, unnamed create, and export in any other shape.
+	for _, path := range []string{"export/accounts/k/1", "export/k", "export", "accounts/k/sign", "accounts/k/signRaw", "accounts"} {
 		for _, op := range []logical.Operation{logical.ReadOperation, logical.CreateOperation, logical.UpdateOperation, logical.ListOperation} {
 			_, err := call(t, b, s, op, path, map[string]interface{}{"rsaPublicKey": "x", "to": "0x00", "data": "0x"})
 			if !errors.Is(err, logical.ErrUnsupportedPath) {
@@ -626,6 +639,9 @@ func TestNoResponseHoldsAPrivateKey(t *testing.T) {
 		{logical.UpdateOperation, "keys/k/sign", map[string]interface{}{"digest": digest, "version": 1}},
 		{logical.UpdateOperation, "keys/k/sign", map[string]interface{}{"digest": digest, "version": 3}},
 		{logical.UpdateOperation, "keys/k/sign", map[string]interface{}{"digest": "0x00", "version": 2}},
+		{logical.ReadOperation, "export/k/1", nil},
+		{logical.ReadOperation, "export/k/9", nil},
+		{logical.UpdateOperation, "keys/k/config", map[string]interface{}{"exportable": "maybe"}},
 		{logical.DeleteOperation, "keys/k", nil},
 		{logical.HelpOperation, "keys/k", nil},
 		{logical.HelpOperation, "keys/k/sign", nil},

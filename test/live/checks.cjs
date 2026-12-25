@@ -5,7 +5,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
 const v = require('viem');
-const { toAccount, sign: signWithKey } = require('viem/accounts');
+const { toAccount, privateKeyToAccount, sign: signWithKey } = require('viem/accounts');
 const { anvil } = require('viem/chains');
 
 const BAO = process.env.BAO_ADDR;
@@ -93,7 +93,7 @@ const randomDigest = () => `0x${crypto.randomBytes(32).toString('hex')}`;
   const errorsOf = (r) => ((r.json && r.json.errors) || []).join(' | ');
   const addressOf = (publicKey) => `0x${v.keccak256(`0x${publicKey}`).slice(-40)}`;
   const VERSION_FIELDS = ['address', 'public_key', 'created_at', 'imported'];
-  const READ_FIELDS = ['name', 'latest_version', 'min_version', 'deletion_allowed', 'imported', 'versions'];
+  const READ_FIELDS = ['name', 'latest_version', 'min_version', 'deletion_allowed', 'imported', 'exportable', 'versions'];
   // Reads a key and checks the shape of the whole answer, each version entry included.
   async function readKey(name = NAME, token = root) {
     const data = (await must('GET', `${MOUNT}/keys/${name}`, { token })).data;
@@ -182,8 +182,9 @@ const randomDigest = () => `0x${crypto.randomBytes(32).toString('hex')}`;
     ['signing with an unknown key', 'POST', `${MOUNT}/keys/missing/sign`, { digest, version: 1 }, 'key does not exist'],
     ['rotate with a field', 'POST', `${MOUNT}/keys/${NAME}/rotate`, { private_key: secret }, 'rotate takes no input'],
     ['rotating an unknown key', 'POST', `${MOUNT}/keys/missing/rotate`, undefined, 'key does not exist'],
-    ['config with an unknown field', 'POST', configPath, { min_version: 1, exportable: true }, 'unexpected field "exportable"'],
-    ['config with no field', 'POST', configPath, {}, 'give min_version or deletion_allowed'],
+    ['config with an unknown field', 'POST', configPath, { min_version: 1, chainId: true }, 'unexpected field "chainId"'],
+    ['an exportable of 1', 'POST', configPath, { exportable: 1 }, 'exportable must be true or false'],
+    ['config with no field', 'POST', configPath, {}, 'give min_version, deletion_allowed or exportable'],
     ['a min_version above the latest version', 'POST', configPath, { min_version: 2 }, 'cannot be above the latest version'],
     ['a min_version of 0', 'POST', configPath, { min_version: 0 }, 'min_version can only go up'],
     ['a min_version of true', 'POST', configPath, { min_version: true }, 'min_version must be a whole number'],
@@ -200,7 +201,7 @@ const randomDigest = () => `0x${crypto.randomBytes(32).toString('hex')}`;
   }
   ok((await statusOf('GET', `${MOUNT}/keys/evm-import`, { token: root })) === 404, 'a refused import creates nothing and does not echo the key');
   ok((await statusOf('POST', `${MOUNT}/keys`, { token: root })) === 405, 'creating a key with no name is not supported (405)');
-  for (const path of [`export/accounts/${NAME}`, `export/${NAME}`, `export/${NAME}/1`, `accounts/${NAME}/sign`, `keys/${NAME}/export`]) {
+  for (const path of [`export/accounts/${NAME}/1`, `export/${NAME}`, `export`, `accounts/${NAME}/sign`, `keys/${NAME}/export`]) {
     ok((await statusOf('GET', `${MOUNT}/${path}`, { token: root })) === 404, `${path} does not exist (404)`);
   }
   const afterBad = await readKey();
@@ -348,7 +349,7 @@ const randomDigest = () => `0x${crypto.randomBytes(32).toString('hex')}`;
   const retiredAfterSnapshot = await bao('POST', signPath, { token: signer, body: { digest, version: 1 } });
   ok(retiredAfterSnapshot.status === 400 && errorsOf(retiredAfterSnapshot).includes('version 1 is retired'), 'version 1, retired after the snapshot, is refused (400)');
   const allowed = (await must('POST', configPath, { token: root, body: { deletion_allowed: true } })).data;
-  ok(onlyFields(allowed, 'name', 'min_version', 'deletion_allowed') && allowed.name === NAME && allowed.min_version === 2 && allowed.deletion_allowed === true, 'config returns the name, min_version and deletion_allowed, and nothing else');
+  ok(onlyFields(allowed, 'name', 'min_version', 'deletion_allowed', 'exportable') && allowed.name === NAME && allowed.min_version === 2 && allowed.deletion_allowed === true, 'config returns the name, min_version and deletion_allowed, and nothing else');
   ok((await statusOf('DELETE', `${MOUNT}/keys/${NAME}`, { token: root })) === 204, 'with deletion_allowed set, the key is deleted');
   const gone = await bao('POST', signPath, { token: signer, body: { digest, version: 1 } });
   ok((await statusOf('GET', `${MOUNT}/keys/${NAME}`, { token: root })) === 404 && gone.status === 400 && errorsOf(gone).includes('key does not exist'), 'the deleted key cannot be read or signed with');
@@ -367,7 +368,7 @@ const randomDigest = () => `0x${crypto.randomBytes(32).toString('hex')}`;
   // --- min_version: retiring a version is for good -----------------------------------
   const retire = (min_version) => bao('POST', configPath, { token: root, body: { min_version } });
   const raised = await retire(2);
-  ok(raised.status === 200 && onlyFields(raised.json.data, 'name', 'min_version', 'deletion_allowed') && raised.json.data.min_version === 2, 'min_version is raised to 2');
+  ok(raised.status === 200 && onlyFields(raised.json.data, 'name', 'min_version', 'deletion_allowed', 'exportable') && raised.json.data.min_version === 2, 'min_version is raised to 2');
   const retired = await bao('POST', signPath, { token: signer, body: { digest, version: 1 } });
   ok(retired.status === 400 && errorsOf(retired).includes('version 1 is retired'), 'a version below min_version is refused (400)');
   const live2 = await signDigest(digest, 2);
@@ -518,6 +519,107 @@ const randomDigest = () => `0x${crypto.randomBytes(32).toString('hex')}`;
   const importSnapshot = await raw('GET', 'sys/storage/raft/snapshot', { token: root });
   const unpacked = zlib.gunzipSync(importSnapshot.bytes);
   ok(importSnapshot.status === 200 && unpacked.length > 10000 && !holdsKnownKey(importSnapshot.bytes) && !holdsKnownKey(unpacked), 'a raft snapshot, unpacked, does not hold the key in clear');
+
+  // --- export: off by default, a one-way switch, its own policy line ------------------
+  const EXPORTED = 'evm-exportable';
+  const exportPath = (name, version) => `${MOUNT}/export/${name}/${version}`;
+  const exportedConfig = `${MOUNT}/keys/${EXPORTED}/config`;
+  const made = (await must('POST', `${MOUNT}/keys/${EXPORTED}`, { token: root })).data;
+  await must('PUT', 'sys/policies/acl/exporter', { token: root, body: { policy: `path "${MOUNT}/export/${EXPORTED}/*" { capabilities = ["read"] }\n` } });
+  const exporter = await tokenFor('exporter');
+  const notExportable = async (name, token) => { const r = await bao('GET', exportPath(name, 1), { token }); return r.status === 400 && errorsOf(r).includes('not exportable'); };
+  ok((await notExportable(EXPORTED, root)) && (await notExportable(EXPORTED, exporter)) && (await notExportable(IMPORTED, root)) && (await readKey(EXPORTED)).exportable === false,
+    'export of a default key and of an imported key is refused (400), also for the root token');
+  ok((await statusOf('GET', exportPath(NAME, 2), { token: signer })) === 403 && (await statusOf('GET', exportPath(EXPORTED, 1), { token: signer })) === 403
+    && (await statusOf('POST', `${MOUNT}/keys/${NAME}/config`, { token: signer, body: { exportable: true } })) === 403 && (await readKey(NAME)).exportable === false,
+  'the sign-only token cannot export and cannot turn exportable on (403)');
+  ok((await statusOf('POST', exportedConfig, { token: exporter, body: { exportable: true } })) === 403 && (await notExportable(EXPORTED, root)), 'the export-only token cannot turn exportable on (403)');
+
+  const flagged = (await must('POST', exportedConfig, { token: root, body: { exportable: true } })).data;
+  ok(onlyFields(flagged, 'name', 'min_version', 'deletion_allowed', 'exportable') && flagged.exportable === true && (await readKey(EXPORTED)).exportable === true, 'exportable is turned on through config, and read shows it');
+  const exportedOne = await bao('GET', exportPath(EXPORTED, 1), { token: exporter });
+  const exportedKey = exportedOne.status === 200 ? exportedOne.json.data.private_key : '';
+  const localAccount = privateKeyToAccount(exportedKey);
+  ok(onlyFields(exportedOne.json.data, 'name', 'version', 'address', 'private_key') && /^0x[0-9a-f]{64}$/.test(exportedKey) && exportedOne.json.data.address === made.address
+    && exportedOne.json.data.version === 1 && v.getAddress(localAccount.address) === v.getAddress(made.address),
+  'the export-only token exports version 1: exactly {name, version, address, private_key}, and the key gives the version\'s address');
+  const pluginSig = await signDigest(digest, 1, { token: root, name: EXPORTED });
+  const localSig = await signWithKey({ hash: digest, privateKey: exportedKey });
+  ok(pluginSig.r === localSig.r && pluginSig.s === localSig.s, 'the exported key signs exactly as the plugin does with that version');
+  await test.setBalance({ address: localAccount.address, value: v.parseEther('5') });
+  const localHash = await v.createWalletClient({ account: localAccount, chain: anvil, transport }).sendTransaction({ to: dead, value: v.parseEther('0.1') });
+  const localTx = await pub.getTransaction({ hash: localHash });
+  ok((await pub.waitForTransactionReceipt({ hash: localHash })).status === 'success' && v.getAddress(localTx.from) === v.getAddress(made.address), 'Anvil accepts a transfer signed locally with the exported key, from the version\'s address');
+
+  for (const off of [false, 'false']) {
+    const r = await bao('POST', exportedConfig, { token: root, body: { exportable: off, deletion_allowed: true } });
+    ok(r.status === 400 && errorsOf(r).includes('cannot be turned off'), `setting exportable back to ${JSON.stringify(off)} is refused (400)`);
+  }
+  const stillOn = await readKey(EXPORTED);
+  ok(stillOn.exportable === true && stillOn.deletion_allowed === false && (await statusOf('GET', exportPath(EXPORTED, 1), { token: exporter })) === 200, 'the flag still reads true, the refused request changed nothing, and the key still exports');
+  for (const spelling of ['01', '000000001']) {
+    const r = await bao('GET', exportPath(EXPORTED, spelling), { token: exporter });
+    ok(r.status === 400 && errorsOf(r).includes('no leading zero') && !JSON.stringify(r.json).includes(exportedKey.slice(2)), `export of version 1 spelled ${spelling} is refused (400)`);
+  }
+  const exporterMayNot = [
+    ['sign', 'POST', `${MOUNT}/keys/${EXPORTED}/sign`, { digest, version: 1 }], ['rotate', 'POST', `${MOUNT}/keys/${EXPORTED}/rotate`, undefined],
+    ['config', 'POST', exportedConfig, { deletion_allowed: true }], ['read', 'GET', `${MOUNT}/keys/${EXPORTED}`, undefined],
+    ['delete', 'DELETE', `${MOUNT}/keys/${EXPORTED}`, undefined], ['list', 'LIST', `${MOUNT}/keys`, undefined],
+    ['export another key', 'GET', exportPath(NAME, 2), undefined], ['import', 'POST', importPath('evm-by-exporter'), { ciphertext: wrap(KNOWN_KEY) }],
+  ];
+  for (const [what, method, target, body] of exporterMayNot) ok((await statusOf(method, target, { token: exporter, body })) === 403, `the export-only token cannot ${what} (403)`);
+
+  const exportedTwo = (await must('POST', `${MOUNT}/keys/${EXPORTED}/rotate`, { token: root })).data;
+  await must('POST', exportedConfig, { token: root, body: { min_version: 2 } });
+  const retiredExport = await bao('GET', exportPath(EXPORTED, 1), { token: exporter });
+  const secondExport = await bao('GET', exportPath(EXPORTED, 2), { token: exporter });
+  ok(retiredExport.status === 400 && errorsOf(retiredExport).includes('is retired'), 'export of a retired version is refused (400)');
+  ok(secondExport.status === 200 && secondExport.json.data.address === exportedTwo.address && secondExport.json.data.private_key !== exportedKey
+    && v.getAddress(privateKeyToAccount(secondExport.json.data.private_key).address) === v.getAddress(exportedTwo.address) && (await readKey(EXPORTED)).exportable === true,
+  'after a rotation the key is still exportable, and version 2 exports its own key');
+  for (const [what, version, reason] of [['a version that does not exist', 3, 'does not exist'], ['version 0', 0, 'whole number'], ['a version of "1.0"', '1.0', 'whole number']]) {
+    const r = await bao('GET', exportPath(EXPORTED, version), { token: exporter });
+    ok(r.status === 400 && errorsOf(r).includes(reason), `export of ${what} is refused (400)`);
+  }
+  const atCreation = (await must('POST', `${MOUNT}/keys/evm-exportable-new`, { token: root, body: { exportable: true } })).data;
+  const atCreationExport = await bao('GET', exportPath('evm-exportable-new', 1), { token: root });
+  ok(onlyFields(atCreation, 'name', 'version', 'address') && atCreationExport.status === 200 && atCreationExport.json.data.address === atCreation.address, 'a key made with exportable: true exports');
+  ok(await notExportable(NAME, root), 'the signing key, never made exportable, still refuses export');
+
+  // The recommended ceremony policy: everything but the exportable flag.
+  const CEREMONY = 'evm-ceremony';
+  await must('PUT', 'sys/policies/acl/ceremony', { token: root, body: { policy:
+    `path "${MOUNT}/keys/${CEREMONY}" { capabilities = ["create", "read"] denied_parameters = { "exportable" = [] } }\n`
+    + `path "${MOUNT}/keys/${CEREMONY}/config" { capabilities = ["update"] denied_parameters = { "exportable" = [] } }\n` } });
+  const ceremony = await tokenFor('ceremony');
+  const ceremonyConfig = `${MOUNT}/keys/${CEREMONY}/config`;
+  ok((await statusOf('POST', `${MOUNT}/keys/${CEREMONY}`, { token: ceremony, body: { exportable: true } })) === 403 && (await statusOf('GET', `${MOUNT}/keys/${CEREMONY}`, { token: root })) === 404,
+    'the ceremony token cannot make a key with exportable (403), and no key is made');
+  ok((await statusOf('POST', `${MOUNT}/keys/${CEREMONY}`, { token: ceremony })) === 200 && (await statusOf('POST', ceremonyConfig, { token: ceremony, body: { deletion_allowed: true } })) === 200,
+    'the ceremony token makes a plain key and changes its other settings');
+  ok((await statusOf('POST', ceremonyConfig, { token: ceremony, body: { exportable: true } })) === 403 && (await statusOf('POST', ceremonyConfig, { token: ceremony, body: { exportable: false } })) === 403
+    && (await notExportable(CEREMONY, root)), 'the ceremony token cannot send exportable to config (403), and the key stays not exportable');
+  // Turning export on is its own policy, on its own token; added to the ceremony policy, the denial still wins.
+  await must('PUT', 'sys/policies/acl/export-on', { token: root, body: { policy: `path "${MOUNT}/keys/${CEREMONY}/config" { capabilities = ["update"] }\n` } });
+  const ceremonyAndOn = (await must('POST', 'auth/token/create', { token: root, body: { policies: ['ceremony', 'export-on'], no_default_policy: true } })).auth.client_token;
+  ok((await statusOf('POST', ceremonyConfig, { token: ceremonyAndOn, body: { exportable: true } })) === 403 && (await notExportable(CEREMONY, root)), 'a token with the ceremony policy and the export-on policy still cannot turn exportable on (403)');
+  const exportOn = await tokenFor('export-on');
+  ok((await statusOf('POST', ceremonyConfig, { token: exportOn, body: { exportable: true } })) === 200 && (await readKey(CEREMONY)).exportable === true
+    && (await statusOf('GET', exportPath(CEREMONY, 1), { token: exportOn })) === 403, 'the export-on token turns exportable on, and cannot export (403)');
+
+  // The exported keys may be in no log; the flag change and each export must be in the audit log.
+  const exportedKeys = [exportedKey, secondExport.json.data.private_key, atCreationExport.json.data.private_key].map((hex) => Buffer.from(hex.slice(2), 'hex'));
+  const holdsExported = (buffer) => exportedKeys.some((key) => [key, Buffer.from(key.toString('hex')), Buffer.from(key.toString('hex').toUpperCase()), Buffer.from(key.toString('base64'))].some((needle) => buffer.includes(needle)));
+  const auditExport = execFileSync('docker', ['exec', CONTAINER, 'cat', '/openbao/logs/audit.log'], big);
+  const exportLogs = spawnSync('docker', ['logs', CONTAINER], big);
+  ok(!holdsExported(auditExport) && exportLogs.status === 0 && !holdsExported(Buffer.concat([exportLogs.stdout, exportLogs.stderr])), 'no exported key is in the audit log or the server log');
+  const entries = auditExport.toString('utf8').split('\n').filter(Boolean).map((line) => JSON.parse(line)).filter((entry) => entry.type === 'response' && entry.request);
+  const answered = (target, policy) => entries.filter((entry) => entry.request.path === target && !entry.error && entry.auth && (entry.auth.policies || []).includes(policy));
+  const flagEntries = answered(exportedConfig, 'root').filter((entry) => entry.request.data && 'exportable' in entry.request.data && entry.response.data.exportable === true);
+  ok(flagEntries.length === 1, 'the audit log has one entry for the flag change, with the caller\'s policy');
+  const exportEntries = answered(exportPath(EXPORTED, 1), 'exporter');
+  ok(exportEntries.length === 2 && answered(exportPath(EXPORTED, 2), 'exporter').length === 1 && exportEntries.every((entry) => String(entry.response.data.private_key).startsWith('hmac-sha256:')),
+    'the audit log has one entry for each export, with the caller\'s policy, and the key only as an HMAC');
 
   // "make up": leave what a person needs to try the running stack by hand.
   if (process.env.KEEP_STACK) {
