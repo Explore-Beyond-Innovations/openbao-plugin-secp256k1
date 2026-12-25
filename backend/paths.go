@@ -87,7 +87,7 @@ func paths(b *backend) []*framework.Path {
 				logical.UpdateOperation: b.configKey,
 			},
 			HelpSynopsis:    "Configure a key.",
-			HelpDescription: "Raises min_version, which retires older versions for good, and sets deletion_allowed.",
+			HelpDescription: "Raises min_version, which retires older versions, and sets deletion_allowed. Restoring a raft snapshot taken before the change brings the old settings back.",
 		},
 		{
 			Pattern: "keys/" + framework.GenericNameRegex("name") + "/sign$",

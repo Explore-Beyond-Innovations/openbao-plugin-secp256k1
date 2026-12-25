@@ -45,7 +45,8 @@ Mounted at `secp/` in the examples.
   There is no "latest" default: after a rotation, a default would sign with a key the
   caller does not expect. The response repeats the version and gives its address.
 - `min_version` retires every lower version: it can no longer sign and is no longer shown.
-  It can only go up, and not past the latest version.
+  It can only go up, and not past the latest version. Restoring a raft snapshot taken
+  before the change undoes it, as it undoes a delete: set `min_version` again after a restore.
 - A field the endpoint does not know is refused, on every endpoint. Numbers must be whole
   numbers and booleans must be `true` or `false`.
 - In the signature, v is the recovery id (0 or 1) and s is in the lower half of the curve
@@ -82,7 +83,7 @@ bao write -f secp/keys/evm-submitter           # makes version 1 inside OpenBao,
 bao read secp/keys/evm-submitter               # versions and their addresses
 bao write secp/keys/evm-submitter/sign digest=0x<64 hex> version=1
 bao write -f secp/keys/evm-submitter/rotate    # version 2: a new address to fund
-bao write secp/keys/evm-submitter/config min_version=2   # retire version 1 for good
+bao write secp/keys/evm-submitter/config min_version=2   # retire version 1
 ```
 
 ## Importing a key

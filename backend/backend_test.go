@@ -426,6 +426,58 @@ func TestCheckName(t *testing.T) {
 	}
 }
 
+// A record this build did not store is refused by every endpoint and never written over.
+func TestUnsupportedRecordsAreRefusedAndLeftUntouched(t *testing.T) {
+	address := "0x2c7536e3605d9c16a7a3d7b1898e529396a65c23"
+	key := strings.Repeat("ab", 32)
+	public := strings.Repeat("cd", 64)
+	version := fmt.Sprintf(`{"address":%q,"private_key":%q,"public_key":%q,"created_at":"2026-12-01T00:00:00Z"}`, address, key, public)
+	for what, stored := range map[string]string{
+		"the earlier build's record": fmt.Sprintf(`{"address":%q,"private_key":%q,"public_key":%q}`, address, key, public),
+		"a null version entry":       `{"latest_version":1,"min_version":1,"deletion_allowed":true,"versions":{"1":null}}`,
+		"an empty version entry":     `{"latest_version":1,"min_version":1,"deletion_allowed":true,"versions":{"1":{}}}`,
+		"no versions":                `{"latest_version":1,"min_version":1,"deletion_allowed":true,"versions":{}}`,
+		"a missing live version":     `{"latest_version":2,"min_version":1,"deletion_allowed":true,"versions":{"1":` + version + `}}`,
+		"latest_version of zero":     `{"latest_version":0,"min_version":0,"deletion_allowed":true,"versions":{"1":` + version + `}}`,
+		"min_version above latest":   `{"latest_version":1,"min_version":2,"deletion_allowed":true,"versions":{"1":` + version + `}}`,
+	} {
+		b, s := setup(t)
+		ctx := context.Background()
+		if err := s.Put(ctx, &logical.StorageEntry{Key: keysPrefix + address, Value: []byte(stored)}); err != nil {
+			t.Fatal(err)
+		}
+		digest := "0x" + strings.Repeat("11", 32)
+		for _, req := range []struct {
+			op   logical.Operation
+			path string
+			data map[string]interface{}
+		}{
+			{logical.ReadOperation, "keys/" + address, nil},
+			{logical.UpdateOperation, "keys/" + address + "/sign", map[string]interface{}{"digest": digest, "version": 1}},
+			{logical.UpdateOperation, "keys/" + address + "/rotate", nil},
+			{logical.UpdateOperation, "keys/" + address + "/config", map[string]interface{}{"deletion_allowed": true}},
+			{logical.UpdateOperation, "keys/" + address + "/config", map[string]interface{}{"min_version": 1}},
+			{logical.UpdateOperation, "keys/" + address + "/import", map[string]interface{}{"ciphertext": "AAAA"}},
+			{logical.UpdateOperation, "keys/" + address, nil},
+			{logical.CreateOperation, "keys/" + address, nil},
+			{logical.DeleteOperation, "keys/" + address, nil},
+		} {
+			// Not through call(): its key-leak check reads the stored records, which here are unreadable.
+			resp, err := b.HandleRequest(ctx, &logical.Request{Operation: req.op, Path: req.path, Storage: s, Data: req.data})
+			if err == nil && (resp == nil || !resp.IsError()) {
+				t.Fatalf("%s: %s %s must be refused, got %v", what, req.op, req.path, resp)
+			}
+			if text := fmt.Sprintf("%v %v", resp, err); !strings.Contains(text, "earlier build") || strings.Contains(text, key) {
+				t.Fatalf("%s: %s %s: wrong refusal: %s", what, req.op, req.path, text)
+			}
+			entry, getErr := s.Get(ctx, keysPrefix+address)
+			if getErr != nil || entry == nil || string(entry.Value) != stored {
+				t.Fatalf("%s: %s %s changed the stored record", what, req.op, req.path)
+			}
+		}
+	}
+}
+
 func TestUnknownFieldsAreRefused(t *testing.T) {
 	b, s := setup(t)
 	secret := strings.Repeat("11", 32)

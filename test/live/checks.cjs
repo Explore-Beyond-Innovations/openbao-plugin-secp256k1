@@ -341,8 +341,12 @@ const randomDigest = () => `0x${crypto.randomBytes(32).toString('hex')}`;
   // --- raft snapshot: a deleted key comes back ---------------------------------------
   const snapshot = await raw('GET', 'sys/storage/raft/snapshot', { token: root });
   ok(snapshot.status === 200 && snapshot.bytes.length > 0, 'a raft snapshot is taken');
+  // Retire version 1 after the snapshot: the restore below must bring it back, as the documents say.
+  await must('POST', configPath, { token: root, body: { min_version: 2 } });
+  const retiredAfterSnapshot = await bao('POST', signPath, { token: signer, body: { digest, version: 1 } });
+  ok(retiredAfterSnapshot.status === 400 && errorsOf(retiredAfterSnapshot).includes('version 1 is retired'), 'version 1, retired after the snapshot, is refused (400)');
   const allowed = (await must('POST', configPath, { token: root, body: { deletion_allowed: true } })).data;
-  ok(onlyFields(allowed, 'name', 'min_version', 'deletion_allowed') && allowed.name === NAME && allowed.min_version === 1 && allowed.deletion_allowed === true, 'config returns the name, min_version and deletion_allowed, and nothing else');
+  ok(onlyFields(allowed, 'name', 'min_version', 'deletion_allowed') && allowed.name === NAME && allowed.min_version === 2 && allowed.deletion_allowed === true, 'config returns the name, min_version and deletion_allowed, and nothing else');
   ok((await statusOf('DELETE', `${MOUNT}/keys/${NAME}`, { token: root })) === 204, 'with deletion_allowed set, the key is deleted');
   const gone = await bao('POST', signPath, { token: signer, body: { digest, version: 1 } });
   ok((await statusOf('GET', `${MOUNT}/keys/${NAME}`, { token: root })) === 404 && gone.status === 400 && errorsOf(gone).includes('key does not exist'), 'the deleted key cannot be read or signed with');
@@ -355,6 +359,8 @@ const randomDigest = () => `0x${crypto.randomBytes(32).toString('hex')}`;
   });
   await waitFor('the key to sign after the restore', async () => { await signDigest(digest); return true; });
   ok((await sameKey()) && (await readKey()).deletion_allowed === false, 'after the restore both versions are back, sign the same, and deletion is off again');
+  const unretired = await signDigest(digest, 1);
+  ok((await readKey()).min_version === 1 && unretired.r === sig1.r && unretired.s === sig1.s, 'after the restore min_version is 1 again and version 1, retired after the snapshot, signs again');
 
   // --- min_version: retiring a version is for good -----------------------------------
   const retire = (min_version) => bao('POST', configPath, { token: root, body: { min_version } });
