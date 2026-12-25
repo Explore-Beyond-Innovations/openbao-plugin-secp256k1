@@ -7,7 +7,8 @@ Report vulnerabilities privately through the repository's security advisories ("
 - Keys are generated inside OpenBao (`POST keys/<name>`) and stored in the plugin's storage,
   which OpenBao encrypts with its barrier key (AES-256-GCM) and seal-wraps where the seal
   supports it. One stored record holds every version of a name.
-- There is no API that returns a private key. A key that is deleted can only come
+- A private key is returned by one path only, `export`, and only for a key whose
+  `exportable` flag is on (see below). A key that is deleted can only come
   back from a raft snapshot taken before the delete or, for an imported key, from whoever
   still holds the key outside OpenBao and may import.
 - A key can be imported once, as version 1 of a new name (`POST keys/<name>/import`). It
@@ -27,6 +28,17 @@ Report vulnerabilities privately through the repository's security advisories ("
 - A caller who may only import and has no valid ciphertext gets the same refusal for a
   name that exists and one that does not. A caller with a valid ciphertext that has not been used is told when
   the name is taken.
+- **Export.** `exportable` is false by default. It is turned on through `config`, or when
+  the key is made, and it can never be turned off, so a key that reads `exportable: true`
+  may exist outside OpenBao from then on. `GET export/<name>/<version>` returns the
+  private key of a live version; a retired one is refused. This follows the built-in
+  Transit engine, with one difference: a request to turn the flag off is refused, where
+  Transit ignores it silently.
+- **The protection against export is the policy, not the plugin.** Whoever holds `config`
+  on a key can turn export on, and whoever also holds `export` can then take the key,
+  including a key made long before. No running service gets either path. Each call is in
+  the audit log by its path and the caller's policies; the exported key is there only as
+  an HMAC. Alert on any request to `export/` and on any `config` request.
 - A key has numbered versions. `rotate` adds a version; it does not change the old ones.
   **A new version is a new address.** Fund it and grant it its on-chain roles before the
   service switches to it. Then move the funds off the old address, and only then raise
@@ -60,8 +72,9 @@ path "secp/keys/<name>"      { capabilities = ["read"] }
 ```
 
 This token can sign with that key and read its addresses. It cannot create, rotate,
-configure, delete or list keys, and it cannot use another key. Do not use a `*` in the
-signing service's paths: `secp/keys/*` would also match `rotate`, `config` and `import`.
+configure, delete, list or export keys, and it cannot use another key. Do not use a `*` in
+the signing service's paths: `secp/keys/*` would also match `rotate`, `config` and
+`import`, and `config` is what turns export on.
 
 Key ceremony (administrators, short-lived token), per key:
 
@@ -82,3 +95,13 @@ path "secp/keys/<name>/import" { capabilities = ["update"] }
 ```
 
 The signing service never gets either line.
+
+Exporting a key (a separate, short-lived token, for the one session that needs it):
+
+```hcl
+path "secp/export/<name>/*" { capabilities = ["read"] }
+```
+
+Turning `exportable` on needs `update` on `secp/keys/<name>/config`, which the key
+ceremony policy above has. Keep the two on different tokens where you can, so that taking
+a key needs both.

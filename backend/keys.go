@@ -66,8 +66,10 @@ type keyRecord struct {
 	MinVersion      int  `json:"min_version"`
 	DeletionAllowed bool `json:"deletion_allowed"`
 	// True when version 1 was imported. It stays true after version 1 is retired.
-	Imported bool                `json:"imported"`
-	Versions map[int]*keyVersion `json:"versions"`
+	Imported bool `json:"imported"`
+	// Whether the export path may return this key's private keys. Once true it stays true.
+	Exportable bool                `json:"exportable"`
+	Versions   map[int]*keyVersion `json:"versions"`
 }
 
 // ethereumAddress is the last 20 bytes of keccak256(X || Y), lower-case and 0x-prefixed.
@@ -250,9 +252,17 @@ func (b *backend) createKey(ctx context.Context, req *logical.Request, data *fra
 	if err := checkName(name); err != nil {
 		return badRequest("%s", err.Error())
 	}
-	// Creation takes no input; a key is imported on its own path, wrapped.
-	if field, found := unknownField(req); found {
-		return badRequest("unexpected field %q: a key is generated inside OpenBao and takes no input", field)
+	// Creation takes no key; a key is imported on its own path, wrapped.
+	if field, found := unknownField(req, "exportable"); found {
+		return badRequest("unexpected field %q: a key is generated inside OpenBao; create takes only exportable", field)
+	}
+	exportable := false
+	if raw, given := req.Data["exportable"]; given {
+		value, valid := trueOrFalse(raw)
+		if !valid {
+			return badRequest("exportable must be true or false")
+		}
+		exportable = value
 	}
 
 	b.lock.Lock()
@@ -269,7 +279,7 @@ func (b *backend) createKey(ctx context.Context, req *logical.Request, data *fra
 	if err != nil {
 		return nil, err
 	}
-	record := &keyRecord{LatestVersion: 1, MinVersion: 1, Versions: map[int]*keyVersion{1: version}}
+	record := &keyRecord{LatestVersion: 1, MinVersion: 1, Exportable: exportable, Versions: map[int]*keyVersion{1: version}}
 	if err := store(ctx, req.Storage, name, record); err != nil {
 		return nil, err
 	}
@@ -341,21 +351,23 @@ func (b *backend) readKey(ctx context.Context, req *logical.Request, data *frame
 		"min_version":      record.MinVersion,
 		"deletion_allowed": record.DeletionAllowed,
 		"imported":         record.Imported,
+		"exportable":       record.Exportable,
 		"versions":         versions,
 	}}, nil
 }
 
-// configKey raises min_version (never lowers it) and sets deletion_allowed.
+// configKey raises min_version (never lowers it), sets deletion_allowed, and turns
+// exportable on (never off).
 func (b *backend) configKey(ctx context.Context, req *logical.Request, data *framework.FieldData) (*logical.Response, error) {
 	name := data.Get("name").(string)
 	if err := checkName(name); err != nil {
 		return badRequest("%s", err.Error())
 	}
-	if field, found := unknownField(req, "min_version", "deletion_allowed"); found {
+	if field, found := unknownField(req, "min_version", "deletion_allowed", "exportable"); found {
 		return badRequest("unexpected field %q", field)
 	}
 	if len(req.Data) == 0 {
-		return badRequest("give min_version or deletion_allowed")
+		return badRequest("give min_version, deletion_allowed or exportable")
 	}
 
 	b.lock.Lock()
@@ -388,6 +400,17 @@ func (b *backend) configKey(ctx context.Context, req *logical.Request, data *fra
 		}
 		record.DeletionAllowed = allowed
 	}
+	if raw, given := req.Data["exportable"]; given {
+		exportable, valid := trueOrFalse(raw)
+		if !valid {
+			return badRequest("exportable must be true or false")
+		}
+		// The built-in engine ignores this request silently; a refusal cannot be mistaken for success.
+		if record.Exportable && !exportable {
+			return badRequest("exportable cannot be turned off once it is on")
+		}
+		record.Exportable = exportable
+	}
 	if err := store(ctx, req.Storage, name, record); err != nil {
 		return nil, err
 	}
@@ -395,6 +418,7 @@ func (b *backend) configKey(ctx context.Context, req *logical.Request, data *fra
 		"name":             name,
 		"min_version":      record.MinVersion,
 		"deletion_allowed": record.DeletionAllowed,
+		"exportable":       record.Exportable,
 	}}, nil
 }
 

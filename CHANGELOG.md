@@ -53,6 +53,19 @@ Explore-Beyond-Innovations (Apache-2.0 §4(b) notice of modifications).
 - The live job imports the published web3.js test key, sends from its address on Anvil,
   and checks that the key is in no log, raft file or snapshot.
 
+**Added: export (a new binary):**
+- Each key has `exportable`, false by default. It is set through `keys/<name>/config` or
+  given at creation, shown by `GET keys/<name>` and in the config response, and cannot be
+  turned off: a request to do so is refused with a 400.
+- `GET export/<name>/<version>` returns that version's private key as `0x` hex with its
+  address. Refused while `exportable` is false and for a retired version. It is the only
+  path that returns a private key.
+- `POST keys/<name>` now accepts `exportable`; any other field is still refused.
+- The stored record gains one field. Keys stored by the previous build read as not
+  exportable; no migration is needed.
+- The live job exports a key, sends a transaction on Anvil signed locally with it, and
+  checks the policies, the audit entries, and that no exported key is in any log.
+
 **Added (no change to the plugin's behaviour or binary):**
 - CI on every pull request: unit tests, vulnerability scan, a build-twice hash comparison
   (`make repro`), and a live job that runs the built binary in OpenBao 2.7.4 and signs

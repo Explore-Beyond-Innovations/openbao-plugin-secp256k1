@@ -24,14 +24,15 @@ import (
 )
 
 //	LIST   keys                 list key names
-//	POST   keys/<name>          generate version 1 of a new key (no fields; `create` in policies)
+//	POST   keys/<name>          generate version 1 of a new key: {exportable} (`create` in policies)
 //	GET    keys/<name>          versions with their addresses and public keys
 //	DELETE keys/<name>          delete a key, only once deletion_allowed is set
 //	POST   keys/<name>/rotate   generate the next version (a new address)
-//	POST   keys/<name>/config   {min_version, deletion_allowed}
+//	POST   keys/<name>/config   {min_version, deletion_allowed, exportable}
 //	POST   keys/<name>/sign     sign a 32-byte digest: {digest: 0x<64 hex>, version: n}
 //	GET    wrapping_key         the public key an import is wrapped to
 //	POST   keys/<name>/import   import a key as version 1 of a new name: {ciphertext}
+//	GET    export/<name>/<n>    the private key of version n, only when the key is exportable
 //
 // A name is lower-case letters, digits and dashes, with no dash at either end.
 func paths(b *backend) []*framework.Path {
@@ -55,8 +56,10 @@ func paths(b *backend) []*framework.Path {
 			HelpDescription: "LIST returns the key names.",
 		},
 		{
-			Pattern:        "keys/" + framework.GenericNameRegex("name") + "$",
-			Fields:         name,
+			Pattern: "keys/" + framework.GenericNameRegex("name") + "$",
+			Fields: with(map[string]*framework.FieldSchema{
+				"exportable": {Type: framework.TypeBool, Description: "Whether the key may be exported. Off unless given; it cannot be turned off later."},
+			}),
 			ExistenceCheck: b.keyExists,
 			Callbacks: map[logical.Operation]framework.OperationFunc{
 				// POST on a new name is a create; on an existing name it is an update, which createKey refuses.
@@ -82,12 +85,13 @@ func paths(b *backend) []*framework.Path {
 			Fields: with(map[string]*framework.FieldSchema{
 				"min_version":      {Type: framework.TypeInt, Description: "Lowest version that may sign. It can only go up."},
 				"deletion_allowed": {Type: framework.TypeBool, Description: "Whether the key may be deleted."},
+				"exportable":       {Type: framework.TypeBool, Description: "Whether the key may be exported. It can be turned on and never off."},
 			}),
 			Callbacks: map[logical.Operation]framework.OperationFunc{
 				logical.UpdateOperation: b.configKey,
 			},
 			HelpSynopsis:    "Configure a key.",
-			HelpDescription: "Raises min_version, which retires older versions, and sets deletion_allowed. Restoring a raft snapshot taken before the change brings the old settings back.",
+			HelpDescription: "Raises min_version, which retires older versions, sets deletion_allowed, and turns exportable on (it cannot be turned off). Restoring a raft snapshot taken before the change brings the old settings back.",
 		},
 		{
 			Pattern: "keys/" + framework.GenericNameRegex("name") + "/sign$",
@@ -119,6 +123,17 @@ func paths(b *backend) []*framework.Path {
 			},
 			HelpSynopsis:    "Import a private key as version 1 of a new name.",
 			HelpDescription: "Takes a key wrapped to this mount's wrapping key, the same format as the built-in transit engine. The name must not exist. The key is marked imported for good. Rotation never imports.",
+		},
+		{
+			Pattern: "export/" + framework.GenericNameRegex("name") + "/(?P<version>[^/]+)$",
+			Fields: with(map[string]*framework.FieldSchema{
+				"version": {Type: framework.TypeString, Description: "The key version to export."},
+			}),
+			Callbacks: map[logical.Operation]framework.OperationFunc{
+				logical.ReadOperation: b.exportKey,
+			},
+			HelpSynopsis:    "Export one version's private key.",
+			HelpDescription: "Returns the private key of one version as 0x-prefixed hex, with its address. Refused unless the key's exportable flag is on, and for a retired version. Grant this path to no running service.",
 		},
 	}
 }
