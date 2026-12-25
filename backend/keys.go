@@ -172,7 +172,29 @@ func load(ctx context.Context, storage logical.Storage, name string) (*keyRecord
 	if err := entry.DecodeJSON(&record); err != nil {
 		return nil, errors.New("decoding key: stored record is malformed")
 	}
+	if !record.wellFormed() {
+		return nil, errUnsupportedRecord
+	}
 	return &record, nil
+}
+
+// errUnsupportedRecord refuses a record this build did not store, so nothing reads half of
+// it or writes over it.
+var errUnsupportedRecord = errors.New("this key was stored by an earlier build of the plugin and is not supported by this one: it is left untouched")
+
+// wellFormed reports whether a record has every version from min_version to latest_version.
+// A record from the earlier build (one flat key per address) decodes to an empty one.
+func (r *keyRecord) wellFormed() bool {
+	if r.MinVersion < 1 || r.MinVersion > r.LatestVersion {
+		return false
+	}
+	for number := r.MinVersion; number <= r.LatestVersion; number++ {
+		version := r.Versions[number]
+		if version == nil || version.Address == "" || len(version.PrivateKey) != 64 || version.PublicKey == "" {
+			return false
+		}
+	}
+	return true
 }
 
 func store(ctx context.Context, storage logical.Storage, name string, record *keyRecord) error {
