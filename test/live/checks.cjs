@@ -301,7 +301,9 @@ const randomDigest = () => `0x${crypto.randomBytes(32).toString('hex')}`;
   // The plugin process is killed after each step: a restart at any point must still sign.
   const inContainer = (...args) => execFileSync('docker', ['exec', CONTAINER, ...args], { encoding: 'utf8' });
   const killPlugin = () => { try { inContainer('pkill', '-f', '/openbao/plugins/secp256k1'); } catch { /* not running */ } };
-  const stillSigns = async () => { killPlugin(); const sig = await signDigest(digest); return sig.r === first.r && sig.s === first.s; };
+  // One retry on a 500: a sign can land while OpenBao is still starting the killed plugin again.
+  const signAfterKill = () => signDigest(digest).catch((e) => { if (e.status !== 500) throw e; return signDigest(digest); });
+  const stillSigns = async () => { killPlugin(); const sig = await signAfterKill(); return sig.r === first.r && sig.s === first.s; };
   inContainer('cp', '/openbao/plugins/secp256k1', '/openbao/plugins/secp256k1-next');
   ok(await stillSigns(), 'upgrade: with the new binary installed under a new file name, signing goes on');
   await must('PUT', 'sys/plugins/catalog/secret/secp256k1', { token: root, body: { sha256: SHA, command: 'secp256k1-next' } });
@@ -492,6 +494,8 @@ const randomDigest = () => `0x${crypto.randomBytes(32).toString('hex')}`;
   const usedTwice = await importKey('evm-imported-again', importedCiphertext, importer);
   ok(usedTwice.status === 400 && errorsOf(usedTwice).includes('already been imported') && (await statusOf('GET', `${MOUNT}/keys/evm-imported-again`, { token: root })) === 404,
     'the same ciphertext is refused under a second name (400)');
+  const usedProbe = [await importKey(IMPORTED, importedCiphertext, importer), await importKey(NAME, importedCiphertext, importer)];
+  ok(usedProbe.every((r) => r.status === 400 && r.text === usedTwice.text), 'a used ciphertext gets the same refusal for a taken name and a free one');
   const ONCE = 'evm-imported-once';
   const onceCiphertext = wrap(KNOWN_KEY);
   ok((await importKey(ONCE, onceCiphertext, importer)).status === 200, 'the key wrapped again is a new ciphertext and imports under another name');

@@ -491,6 +491,12 @@ func TestImportCiphertextWorksOnce(t *testing.T) {
 	succeeded(t, "the first import", resp, err)
 
 	used("a second name", "second")
+	used("a taken name", "taken")
+	used("its own name", "first")
+	// The same bytes in another base64 layout are the same ciphertext.
+	text := ciphertext["ciphertext"].(string)
+	ciphertext = map[string]interface{}{"ciphertext": text[:64] + "\n" + text[64:] + "\n"}
+	used("the same bytes with line breaks", "second")
 	resp, err = config(t, b, s, "first", map[string]interface{}{"deletion_allowed": true})
 	succeeded(t, "config", resp, err)
 	if resp, err = call(t, b, s, logical.DeleteOperation, "keys/first", nil); err != nil || (resp != nil && resp.IsError()) {

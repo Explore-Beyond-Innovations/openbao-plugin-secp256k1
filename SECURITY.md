@@ -25,7 +25,7 @@ Report vulnerabilities privately through the repository's security advisories ("
   snapshot would work again. Destroy the ciphertext and the key file once the import is
   checked, and keep `import` away from every token that does not need it.
 - A caller who may only import and has no valid ciphertext gets the same refusal for a
-  name that exists and one that does not. A caller with a valid ciphertext is told when
+  name that exists and one that does not. A caller with a valid ciphertext that has not been used is told when
   the name is taken.
 - A key has numbered versions. `rotate` adds a version; it does not change the old ones.
   **A new version is a new address.** Fund it and grant it its on-chain roles before the

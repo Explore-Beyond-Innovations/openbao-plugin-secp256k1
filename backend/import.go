@@ -205,14 +205,8 @@ func (b *backend) importKey(ctx context.Context, req *logical.Request, data *fra
 
 	b.lock.Lock()
 	defer b.lock.Unlock()
-	existing, err := load(ctx, req.Storage, name)
-	if err != nil {
-		return nil, err
-	}
-	if existing != nil {
-		return badRequest("key already exists: a key can only be imported under a new name")
-	}
-	// A ciphertext works once, so a leftover copy cannot bring back a deleted key.
+	// A ciphertext works once, so a leftover copy cannot bring back a deleted key. Checked
+	// before the name, so a used one cannot probe for names either.
 	sum := sha256.Sum256(blob)
 	usedPath := usedCiphertextPrefix + hex.EncodeToString(sum[:])
 	used, err := req.Storage.Get(ctx, usedPath)
@@ -221,6 +215,13 @@ func (b *backend) importKey(ctx context.Context, req *logical.Request, data *fra
 	}
 	if used != nil {
 		return badRequest("this ciphertext has already been imported: a ciphertext works once, wrap the key again")
+	}
+	existing, err := load(ctx, req.Storage, name)
+	if err != nil {
+		return nil, err
+	}
+	if existing != nil {
+		return badRequest("key already exists: a key can only be imported under a new name")
 	}
 	// Marked before the key is stored: a failure in between costs a re-wrap, never a reusable ciphertext.
 	if err := req.Storage.Put(ctx, &logical.StorageEntry{Key: usedPath, Value: []byte("{}")}); err != nil {
