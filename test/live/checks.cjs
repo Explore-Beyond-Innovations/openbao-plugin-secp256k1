@@ -1,10 +1,11 @@
 // Live checks against a real OpenBao and Anvil. Started by run.sh; exits non-zero on the first failure.
-const { execFileSync } = require('node:child_process');
+const { execFileSync, spawnSync } = require('node:child_process');
+const zlib = require('node:zlib');
 const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
 const v = require('viem');
-const { toAccount } = require('viem/accounts');
+const { toAccount, sign: signWithKey } = require('viem/accounts');
 const { anvil } = require('viem/chains');
 
 const BAO = process.env.BAO_ADDR;
@@ -91,8 +92,8 @@ const randomDigest = () => `0x${crypto.randomBytes(32).toString('hex')}`;
   const OTHER = 'evm-other';
   const errorsOf = (r) => ((r.json && r.json.errors) || []).join(' | ');
   const addressOf = (publicKey) => `0x${v.keccak256(`0x${publicKey}`).slice(-40)}`;
-  const VERSION_FIELDS = ['address', 'public_key', 'created_at'];
-  const READ_FIELDS = ['name', 'latest_version', 'min_version', 'deletion_allowed', 'versions'];
+  const VERSION_FIELDS = ['address', 'public_key', 'created_at', 'imported'];
+  const READ_FIELDS = ['name', 'latest_version', 'min_version', 'deletion_allowed', 'imported', 'versions'];
   // Reads a key and checks the shape of the whole answer, each version entry included.
   async function readKey(name = NAME, token = root) {
     const data = (await must('GET', `${MOUNT}/keys/${name}`, { token })).data;
@@ -300,7 +301,9 @@ const randomDigest = () => `0x${crypto.randomBytes(32).toString('hex')}`;
   // The plugin process is killed after each step: a restart at any point must still sign.
   const inContainer = (...args) => execFileSync('docker', ['exec', CONTAINER, ...args], { encoding: 'utf8' });
   const killPlugin = () => { try { inContainer('pkill', '-f', '/openbao/plugins/secp256k1'); } catch { /* not running */ } };
-  const stillSigns = async () => { killPlugin(); const sig = await signDigest(digest); return sig.r === first.r && sig.s === first.s; };
+  // One retry on a 500: a sign can land while OpenBao is still starting the killed plugin again.
+  const signAfterKill = () => signDigest(digest).catch((e) => { if (e.status !== 500) throw e; return signDigest(digest); });
+  const stillSigns = async () => { killPlugin(); const sig = await signAfterKill(); return sig.r === first.r && sig.s === first.s; };
   inContainer('cp', '/openbao/plugins/secp256k1', '/openbao/plugins/secp256k1-next');
   ok(await stillSigns(), 'upgrade: with the new binary installed under a new file name, signing goes on');
   await must('PUT', 'sys/plugins/catalog/secret/secp256k1', { token: root, body: { sha256: SHA, command: 'secp256k1-next' } });
@@ -376,6 +379,145 @@ const randomDigest = () => `0x${crypto.randomBytes(32).toString('hex')}`;
   const stillRetired = await bao('POST', signPath, { token: signer, body: { digest, version: 1 } });
   const finalRead = await readKey();
   ok(stillRetired.status === 400 && finalRead.min_version === 2 && Object.keys(finalRead.versions).join() === '2' && finalRead.versions['2'].address === addr2, 'version 1 stays retired and is no longer shown');
+
+  // --- import: a key wrapped to the mount's wrapping key ------------------------------
+  // The published web3.js test key. Wrapped here with OpenSSL (through Node), not with the plugin's library.
+  const KNOWN_KEY = Buffer.from('4c0883a69102937d6231471b5dbb6204fe5129617082792ae468d01a3f362318', 'hex');
+  const KNOWN_ADDRESS = '0x2c7536e3605d9c16a7a3d7b1898e529396a65c23';
+  const IMPORTED = 'evm-imported';
+  const wrappingKey = (await must('GET', `${MOUNT}/wrapping_key`, { token: root })).data;
+  const wrappingPem = wrappingKey.public_key;
+  ok(onlyFields(wrappingKey, 'public_key') && crypto.createPublicKey(wrappingPem).asymmetricKeyDetails.modulusLength === 4096
+    && (await must('GET', `${MOUNT}/wrapping_key`, { token: root })).data.public_key === wrappingPem,
+  'the wrapping key is an RSA-4096 public key, the same on each read, and nothing else is returned');
+  const wrap = (keyBytes, { pem = wrappingPem, oaepHash = 'sha256' } = {}) => {
+    const aes = crypto.randomBytes(32);
+    const first = crypto.publicEncrypt({ key: pem, padding: crypto.constants.RSA_PKCS1_OAEP_PADDING, oaepHash }, aes);
+    const kwp = crypto.createCipheriv('id-aes256-wrap-pad', aes, Buffer.from('a65959a6', 'hex'));
+    return Buffer.concat([first, kwp.update(keyBytes), kwp.final()]).toString('base64');
+  };
+  const importPath = (name) => `${MOUNT}/keys/${name}/import`;
+  const importKey = (name, ciphertext, token = root) => bao('POST', importPath(name), { token, body: { ciphertext } });
+
+  // Tokens: one that may only import, and one that may create keys but has no import line.
+  await must('PUT', 'sys/policies/acl/importer', { token: root, body: { policy: `path "${MOUNT}/wrapping_key" { capabilities = ["read"] }\npath "${MOUNT}/keys/+/import" { capabilities = ["update"] }\n` } });
+  await must('PUT', 'sys/policies/acl/creator', { token: root, body: { policy: `path "${MOUNT}/wrapping_key" { capabilities = ["read"] }\npath "${MOUNT}/keys/+" { capabilities = ["create", "update", "read"] }\n` } });
+  const tokenFor = async (policy) => (await must('POST', 'auth/token/create', { token: root, body: { policies: [policy], no_default_policy: true } })).auth.client_token;
+  const importer = await tokenFor('importer');
+  const creator = await tokenFor('creator');
+  ok((await importKey(IMPORTED, wrap(KNOWN_KEY), signer)).status === 403 && (await statusOf('GET', `${MOUNT}/wrapping_key`, { token: signer })) === 403,
+    'the sign-only token cannot import or read the wrapping key (403)');
+  ok((await importKey(IMPORTED, wrap(KNOWN_KEY), creator)).status === 403, 'a token that may create keys cannot import without its own policy line (403)');
+
+  // Refusals. The bao() helper also fails any refusal that holds 32 bytes of hex.
+  const order = Buffer.from(CURVE_ORDER.toString(16), 'hex');
+  const refusedImport = async (what, ciphertext, reason, secret) => {
+    const r = await importKey(IMPORTED, ciphertext, importer);
+    ok(r.status === 400 && errorsOf(r).includes(reason) && !(secret && (r.text.includes(secret.toString('base64')) || r.text.toLowerCase().includes(secret.toString('hex')))),
+      `import: ${what} is refused (400, "${reason}"), and the refusal does not hold it`);
+  };
+  for (const [what, keyBytes, reason] of [
+    ['a zero key', Buffer.alloc(32), 'zero or not below the curve order'],
+    ['the curve order', order, 'zero or not below the curve order'],
+    ['a key above the curve order', Buffer.alloc(32, 0xff), 'zero or not below the curve order'],
+    ['a 31-byte key', KNOWN_KEY.subarray(1), 'exactly 32 bytes'],
+    ['a 33-byte key', Buffer.concat([KNOWN_KEY, Buffer.from([1])]), 'exactly 32 bytes'],
+  ]) await refusedImport(what, wrap(keyBytes), reason, keyBytes);
+  const otherPair = crypto.generateKeyPairSync('rsa', { modulusLength: 4096 });
+  const hexKey = `0x${KNOWN_KEY.toString('hex')}`;
+  await refusedImport('a key as plain hex', hexKey, 'must be base64', KNOWN_KEY);
+  await refusedImport('a key as plain base64', KNOWN_KEY.toString('base64'), 'could not be unwrapped', KNOWN_KEY);
+  await refusedImport('a key wrapped to another RSA key', wrap(KNOWN_KEY, { pem: otherPair.publicKey.export({ type: 'spki', format: 'pem' }) }), 'could not be unwrapped', KNOWN_KEY);
+  await refusedImport('a key wrapped with SHA-1 OAEP', wrap(KNOWN_KEY, { oaepHash: 'sha1' }), 'could not be unwrapped', KNOWN_KEY);
+  // Wrong shapes are refused before the plugin's own checks: the text is OpenBao's, and must not quote the value.
+  for (const [what, shape] of [['in a list', [hexKey]], ['in an object', { key: hexKey }], ['as a number', 12345]]) {
+    const r = await importKey(IMPORTED, shape, importer);
+    ok(r.status === 400 && !r.text.toLowerCase().includes(KNOWN_KEY.toString('hex')), `import: a plain key sent ${what} is refused (400), and the refusal does not quote it`);
+  }
+  const extra = await bao('POST', importPath(IMPORTED), { token: importer, body: { ciphertext: wrap(KNOWN_KEY), exportable: true } });
+  ok(extra.status === 400 && errorsOf(extra).includes('unexpected field'), 'import: an extra field is refused (400)');
+  const plainCreate = await bao('POST', `${MOUNT}/keys/${IMPORTED}`, { token: root, body: { private_key: hexKey } });
+  ok(plainCreate.status === 400 && errorsOf(plainCreate).includes('unexpected field'), 'creating a key with a plain private_key is refused (400)');
+  ok((await statusOf('GET', `${MOUNT}/keys/${IMPORTED}`, { token: root })) === 404, 'no refused import left a key behind');
+
+  // The import itself, by the import-only token.
+  const importedCiphertext = wrap(KNOWN_KEY);
+  const imported = await importKey(IMPORTED, importedCiphertext, importer);
+  ok(imported.status === 200 && onlyFields(imported.json.data, 'name', 'version', 'address') && imported.json.data.address === KNOWN_ADDRESS && imported.json.data.version === 1,
+    `importing the known key gives ${KNOWN_ADDRESS} as version 1, and nothing else is returned`);
+  ok((await statusOf('GET', `${MOUNT}/keys/${IMPORTED}`, { token: importer })) === 403 && (await statusOf('POST', `${MOUNT}/keys/${IMPORTED}/sign`, { token: importer, body: { digest, version: 1 } })) === 403
+    && (await statusOf('POST', `${MOUNT}/keys/import-made`, { token: importer })) === 403, 'the import-only token cannot read, sign or create (403)');
+  const importedRead = await readKey(IMPORTED);
+  ok(importedRead.imported === true && importedRead.versions['1'].imported === true && importedRead.versions['1'].address === KNOWN_ADDRESS, 'reading the imported key shows imported: true');
+  const generatedRead = await readKey(NAME);
+  ok(generatedRead.imported === false && Object.values(generatedRead.versions).every((version) => version.imported === false), 'a generated key shows imported: false');
+  const expected = await signWithKey({ hash: digest, privateKey: hexKey });
+  const importedSig = await signDigest(digest, 1, { token: root, name: IMPORTED });
+  ok(importedSig.address === KNOWN_ADDRESS && importedSig.r === expected.r && importedSig.s === expected.s, 'the imported key signs exactly as the same key does in viem');
+
+  for (const name of [IMPORTED, NAME]) {
+    const again = await importKey(name, wrap(crypto.randomBytes(32)), importer);
+    ok(again.status === 400 && errorsOf(again).includes('already exists'), `importing onto the existing name ${name} is refused (400)`);
+  }
+  ok((await readKey(IMPORTED)).versions['1'].address === KNOWN_ADDRESS && (await readKey(NAME)).versions['2'].address === addr2, 'the refused imports changed neither key');
+  // Without a valid ciphertext, the import-only token cannot tell a taken name from a free one.
+  const garbage = crypto.randomBytes(552).toString('base64');
+  const probes = [];
+  for (const name of [IMPORTED, NAME, 'evm-free-name']) probes.push(await importKey(name, garbage, importer));
+  ok(probes.every((r) => r.status === 400 && r.text === probes[0].text) && errorsOf(probes[0]).includes('could not be unwrapped'),
+    'a garbage ciphertext gets the same refusal for a taken name and a free one');
+
+  const knownAccount = accountFor(KNOWN_ADDRESS, 1);
+  // accountFor signs with the sign-only token's key name, so sign for the imported name here.
+  const importedAccount = toAccount({
+    address: knownAccount.address,
+    async signMessage() { throw new Error('not used'); },
+    async signTypedData() { throw new Error('not used'); },
+    async signTransaction(tx, { serializer = v.serializeTransaction } = {}) {
+      return serializer(tx, await signDigest(v.keccak256(serializer(tx)), 1, { token: root, name: IMPORTED }));
+    },
+  });
+  const importedWallet = v.createWalletClient({ account: importedAccount, chain: anvil, transport });
+  await test.setBalance({ address: importedAccount.address, value: v.parseEther('5') });
+  const importedHash = await importedWallet.sendTransaction({ to: dead, value: v.parseEther('0.1') });
+  const importedTx = await pub.getTransaction({ hash: importedHash });
+  ok((await pub.waitForTransactionReceipt({ hash: importedHash })).status === 'success' && v.getAddress(importedTx.from) === v.getAddress(KNOWN_ADDRESS), 'Anvil accepts a transfer from the imported key\'s address');
+
+  const rotateWithKey = await bao('POST', `${MOUNT}/keys/${IMPORTED}/rotate`, { token: root, body: { ciphertext: wrap(KNOWN_KEY) } });
+  ok(rotateWithKey.status === 400 && errorsOf(rotateWithKey).includes('unexpected field'), 'rotate does not take a key to import (400)');
+  const importedRotated = (await must('POST', `${MOUNT}/keys/${IMPORTED}/rotate`, { token: root })).data;
+  const afterImportRotate = await readKey(IMPORTED);
+  ok(importedRotated.version === 2 && importedRotated.address !== KNOWN_ADDRESS && afterImportRotate.imported === true && afterImportRotate.versions['1'].imported === true && afterImportRotate.versions['2'].imported === false,
+    'rotating an imported key generates version 2; the key stays marked imported and version 2 is not');
+
+  // A ciphertext works once: not under a second name, and not after its key is deleted.
+  const usedTwice = await importKey('evm-imported-again', importedCiphertext, importer);
+  ok(usedTwice.status === 400 && errorsOf(usedTwice).includes('already been imported') && (await statusOf('GET', `${MOUNT}/keys/evm-imported-again`, { token: root })) === 404,
+    'the same ciphertext is refused under a second name (400)');
+  const usedProbe = [await importKey(IMPORTED, importedCiphertext, importer), await importKey(NAME, importedCiphertext, importer)];
+  ok(usedProbe.every((r) => r.status === 400 && r.text === usedTwice.text), 'a used ciphertext gets the same refusal for a taken name and a free one');
+  const ONCE = 'evm-imported-once';
+  const onceCiphertext = wrap(KNOWN_KEY);
+  ok((await importKey(ONCE, onceCiphertext, importer)).status === 200, 'the key wrapped again is a new ciphertext and imports under another name');
+  await must('POST', `${MOUNT}/keys/${ONCE}/config`, { token: root, body: { deletion_allowed: true } });
+  ok((await statusOf('DELETE', `${MOUNT}/keys/${ONCE}`, { token: root })) === 204, 'that imported key is deleted');
+  const afterDelete = [await importKey(ONCE, onceCiphertext, importer), await importKey('evm-imported-back', onceCiphertext, importer)];
+  ok(afterDelete.every((r) => r.status === 400 && errorsOf(r).includes('already been imported')) && (await statusOf('GET', `${MOUNT}/keys/${ONCE}`, { token: root })) === 404,
+    'its ciphertext cannot bring the deleted key back, under the old name or a new one (400)');
+
+  // Nowhere on disk or in a log may the imported key be readable: hex, base64 or raw bytes.
+  const holdsKnownKey = (buffer) => [KNOWN_KEY, Buffer.from(KNOWN_KEY.toString('hex')), Buffer.from(KNOWN_KEY.toString('hex').toUpperCase()), Buffer.from(KNOWN_KEY.toString('base64'))].some((needle) => buffer.includes(needle));
+  const big = { maxBuffer: 1024 * 1024 * 1024 };
+  const auditAfter = execFileSync('docker', ['exec', CONTAINER, 'cat', '/openbao/logs/audit.log'], big);
+  ok(auditAfter.includes(importPath(IMPORTED)) && !holdsKnownKey(auditAfter) && !auditAfter.includes(importedCiphertext), 'the audit log records the import by path and holds neither the key nor the ciphertext');
+  const logs = spawnSync('docker', ['logs', CONTAINER], big);
+  const serverLog = Buffer.concat([logs.stdout, logs.stderr]);
+  ok(logs.status === 0 && serverLog.includes('secp256k1') && !holdsKnownKey(serverLog) && !serverLog.includes(importedCiphertext), 'the server log holds neither the key nor the ciphertext');
+  const raftFiles = execFileSync('docker', ['exec', CONTAINER, 'tar', '-cf', '-', '/openbao/file'], big);
+  ok(raftFiles.length > 100000 && !holdsKnownKey(raftFiles), 'the raft files do not hold the key in clear');
+  const importSnapshot = await raw('GET', 'sys/storage/raft/snapshot', { token: root });
+  const unpacked = zlib.gunzipSync(importSnapshot.bytes);
+  ok(importSnapshot.status === 200 && unpacked.length > 10000 && !holdsKnownKey(importSnapshot.bytes) && !holdsKnownKey(unpacked), 'a raft snapshot, unpacked, does not hold the key in clear');
 
   // "make up": leave what a person needs to try the running stack by hand.
   if (process.env.KEEP_STACK) {

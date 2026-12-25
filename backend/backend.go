@@ -18,6 +18,7 @@ package backend
 
 import (
 	"context"
+	"crypto/rsa"
 	"sync"
 
 	"github.com/openbao/openbao/sdk/v2/framework"
@@ -27,8 +28,8 @@ import (
 const backendHelp = `
 The secp256k1 secrets engine generates secp256k1 keys inside OpenBao and signs 32-byte
 digests with them. A key has a name and numbered versions; each version has its own
-address, and signing must name the version. Private keys are never returned, and keys
-cannot be imported or exported: there is no API for either.
+address, and signing must name the version. Private keys are never returned. A key can
+be imported once, wrapped to the mount's wrapping key, as version 1 of a new name.
 `
 
 // Factory returns the backend.
@@ -43,12 +44,13 @@ func Factory(ctx context.Context, conf *logical.BackendConfig) (logical.Backend,
 // Backend returns the backend.
 func Backend() *backend {
 	var b backend
+	b.newWrappingKey = generateWrappingKey
 	b.Backend = &framework.Backend{
 		Help:  backendHelp,
 		Paths: paths(&b),
 		PathsSpecial: &logical.Paths{
 			// Seal-wrapped where the seal supports it (HSM/KMS seals).
-			SealWrapStorage: []string{keysPrefix},
+			SealWrapStorage: []string{keysPrefix, wrappingKeyPath},
 		},
 		Secrets:     []*framework.Secret{},
 		BackendType: logical.TypeLogical,
@@ -60,4 +62,6 @@ type backend struct {
 	*framework.Backend
 	// Guards each read-change-write of a key record (create, rotate, config, delete).
 	lock sync.RWMutex
+	// A field so a test can slow it down.
+	newWrappingKey func() (*rsa.PrivateKey, error)
 }

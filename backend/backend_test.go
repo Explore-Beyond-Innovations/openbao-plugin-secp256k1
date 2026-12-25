@@ -159,9 +159,9 @@ func read(t *testing.T, b *backend, s logical.Storage, name string) map[string]i
 	t.Helper()
 	resp, err := call(t, b, s, logical.ReadOperation, "keys/"+name, nil)
 	data := succeeded(t, "read", resp, err)
-	exactFields(t, "read", data, "name", "latest_version", "min_version", "deletion_allowed", "versions")
+	exactFields(t, "read", data, "name", "latest_version", "min_version", "deletion_allowed", "imported", "versions")
 	for number, version := range data["versions"].(map[string]interface{}) {
-		exactFields(t, "read, version "+number, version.(map[string]interface{}), "address", "public_key", "created_at")
+		exactFields(t, "read, version "+number, version.(map[string]interface{}), "address", "public_key", "created_at", "imported")
 	}
 	return data
 }
@@ -385,7 +385,7 @@ func TestCreateNeverReplacesAKey(t *testing.T) {
 func TestBadNames(t *testing.T) {
 	b, s := setup(t)
 	create(t, b, s, "k")
-	for _, name := range []string{"K", "Evm-Submitter", "a_b", "a.b", "-a", strings.Repeat("a", maxNameLength+1)} {
+	for _, name := range []string{"K", "Evm-Submitter", "a_b", "a.b", "-a", "a-", "a-b-", strings.Repeat("a", maxNameLength+1)} {
 		for _, req := range []struct {
 			op   logical.Operation
 			path string
@@ -396,6 +396,7 @@ func TestBadNames(t *testing.T) {
 			{logical.UpdateOperation, "keys/" + name + "/rotate"},
 			{logical.UpdateOperation, "keys/" + name + "/config"},
 			{logical.UpdateOperation, "keys/" + name + "/sign"},
+			{logical.UpdateOperation, "keys/" + name + "/import"},
 		} {
 			resp, err := call(t, b, s, req.op, req.path, map[string]interface{}{})
 			if err == nil && (resp == nil || !resp.IsError()) {
@@ -408,6 +409,21 @@ func TestBadNames(t *testing.T) {
 	}
 	create(t, b, s, strings.Repeat("a", maxNameLength))
 	create(t, b, s, "0-9-z")
+}
+
+// OpenBao's own path matching already turns away a name ending in a dash, so the rule is
+// checked here directly.
+func TestCheckName(t *testing.T) {
+	for _, name := range []string{"a", "0", "a-b", "evm-gas-1", strings.Repeat("a", maxNameLength)} {
+		if err := checkName(name); err != nil {
+			t.Fatalf("%q must be a valid name: %v", name, err)
+		}
+	}
+	for _, name := range []string{"", "-", "a-", "-a", "a-b-", "A", "a_b", "a.b", "a b", "a/b", strings.Repeat("a", maxNameLength+1)} {
+		if checkName(name) == nil {
+			t.Fatalf("%q must not be a valid name", name)
+		}
+	}
 }
 
 // A record this build did not store is refused by every endpoint and never written over.
@@ -427,6 +443,8 @@ func TestUnsupportedRecordsAreRefusedAndLeftUntouched(t *testing.T) {
 	} {
 		b, s := setup(t)
 		ctx := context.Background()
+		// Import checks its ciphertext before the name, so this row needs a valid one.
+		ciphertext := wrap(t, b, s, unhex(t, knownKey))
 		if err := s.Put(ctx, &logical.StorageEntry{Key: keysPrefix + address, Value: []byte(stored)}); err != nil {
 			t.Fatal(err)
 		}
@@ -441,6 +459,7 @@ func TestUnsupportedRecordsAreRefusedAndLeftUntouched(t *testing.T) {
 			{logical.UpdateOperation, "keys/" + address + "/rotate", nil},
 			{logical.UpdateOperation, "keys/" + address + "/config", map[string]interface{}{"deletion_allowed": true}},
 			{logical.UpdateOperation, "keys/" + address + "/config", map[string]interface{}{"min_version": 1}},
+			{logical.UpdateOperation, "keys/" + address + "/import", map[string]interface{}{"ciphertext": ciphertext}},
 			{logical.UpdateOperation, "keys/" + address, nil},
 			{logical.CreateOperation, "keys/" + address, nil},
 			{logical.DeleteOperation, "keys/" + address, nil},

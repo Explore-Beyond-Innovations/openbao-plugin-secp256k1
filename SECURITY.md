@@ -7,8 +7,26 @@ Report vulnerabilities privately through the repository's security advisories ("
 - Keys are generated inside OpenBao (`POST keys/<name>`) and stored in the plugin's storage,
   which OpenBao encrypts with its barrier key (AES-256-GCM) and seal-wraps where the seal
   supports it. One stored record holds every version of a name.
-- There is no API that returns or accepts a private key. A key that is deleted can only
-  come back from a raft snapshot taken before the delete.
+- There is no API that returns a private key. A key that is deleted can only come
+  back from a raft snapshot taken before the delete or, for an imported key, from whoever
+  still holds the key outside OpenBao and may import.
+- A key can be imported once, as version 1 of a new name (`POST keys/<name>/import`). It
+  must be wrapped to the mount's wrapping key (RSA-4096 OAEP with SHA-256, then AES-KWP),
+  so it is never in a request in clear; a plain key is refused. An imported key is marked
+  `imported: true` for good, because it has existed outside OpenBao and this plugin cannot
+  vouch for where it has been. Prefer a key made inside OpenBao.
+- The wrapping key's private half is stored like the keys are and is never returned. It is
+  made on first use and is not rotated.
+- **An import ciphertext works once.** The plugin stores the SHA-256 of each ciphertext it
+  accepts and refuses that ciphertext from then on, under any name, also after the key is
+  deleted. So a leftover ciphertext file cannot bring back a deleted or retired key. Two
+  limits: the key itself, wrapped again, is a new ciphertext and is accepted; and a raft
+  snapshot restore brings back the older list, so a ciphertext accepted after that
+  snapshot would work again. Destroy the ciphertext and the key file once the import is
+  checked, and keep `import` away from every token that does not need it.
+- A caller who may only import and has no valid ciphertext gets the same refusal for a
+  name that exists and one that does not. A caller with a valid ciphertext that has not been used is told when
+  the name is taken.
 - A key has numbered versions. `rotate` adds a version; it does not change the old ones.
   **A new version is a new address.** Fund it and grant it its on-chain roles before the
   service switches to it. Then move the funds off the old address, and only then raise
@@ -43,7 +61,7 @@ path "secp/keys/<name>"      { capabilities = ["read"] }
 
 This token can sign with that key and read its addresses. It cannot create, rotate,
 configure, delete or list keys, and it cannot use another key. Do not use a `*` in the
-signing service's paths: `secp/keys/*` would also match `rotate` and `config`.
+signing service's paths: `secp/keys/*` would also match `rotate`, `config` and `import`.
 
 Key ceremony (administrators, short-lived token), per key:
 
@@ -55,3 +73,12 @@ path "secp/keys/<name>/config" { capabilities = ["update"] }
 ```
 
 Add `delete` on `secp/keys/<name>` only for the session that retires a key.
+
+Importing a key (a separate, short-lived token, for the one session that needs it):
+
+```hcl
+path "secp/wrapping_key"       { capabilities = ["read"] }
+path "secp/keys/<name>/import" { capabilities = ["update"] }
+```
+
+The signing service never gets either line.

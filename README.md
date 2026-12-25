@@ -2,7 +2,8 @@
 
 An OpenBao secrets engine that generates secp256k1 (Ethereum) keys **inside OpenBao** and
 signs 32-byte digests with them. A key has a name and numbered versions; each version has
-its own address. Private keys are never returned, and there is no way to import or export one.
+its own address. Private keys are never returned. An existing key can be imported once,
+wrapped, as version 1 of a new name; there is no export.
 
 This is the Explore-Beyond-Innovations fork of deltaDAO's plugin, itself a hardened fork of
 [pelipas/vault-plugin-secp256k1](https://github.com/pelipas/vault-plugin-secp256k1), which is
@@ -27,14 +28,19 @@ Mounted at `secp/` in the examples.
 | `POST` | `secp/keys/<name>/rotate` | none (any field is refused) | `{name, version, address}` |
 | `POST` | `secp/keys/<name>/config` | `{min_version, deletion_allowed}` (one or both) | `{name, min_version, deletion_allowed}` |
 | `POST` | `secp/keys/<name>/sign` | `{digest: "0x<64 hex>", version: n}` | `{signature: "0x<r‖s‖v>", version, address}` |
+| `GET` | `secp/wrapping_key` | | `{public_key: "<PEM>"}` |
+| `POST` | `secp/keys/<name>/import` | `{ciphertext: "<base64>"}` | `{name, version: 1, address}` |
 
-- A name is 1 to 64 lower-case letters, digits and dashes, and starts with a letter or digit.
+- A name is 1 to 64 lower-case letters, digits and dashes, and starts and ends with a letter
+  or digit.
 - `POST secp/keys/<name>` makes version 1. It never replaces a key: an existing name is
   refused. In policies it is the `create` capability.
 - `rotate` adds the next version. **A new version is a new address.** It has no funds and
   no on-chain role until you give it some. Older versions keep signing.
 - `versions` in the read response maps each live version number to
-  `{address, public_key, created_at}`. The public key is uncompressed X‖Y in hex.
+  `{address, public_key, created_at, imported}`. The public key is uncompressed X‖Y in hex.
+- `imported` is true for a key that was brought in and false for one made here. The key's
+  own `imported` stays true for good, also after version 1 is retired.
 - **`version` is required when signing.** A request with no version is refused with a 400.
   There is no "latest" default: after a rotation, a default would sign with a key the
   caller does not expect. The response repeats the version and gives its address.
@@ -80,6 +86,45 @@ bao write -f secp/keys/evm-submitter/rotate    # version 2: a new address to fun
 bao write secp/keys/evm-submitter/config min_version=2   # retire version 1
 ```
 
+## Importing a key
+
+Make a key inside OpenBao when you can. Import only when an address has to be kept.
+
+`import` takes the key wrapped to the mount's wrapping key, in the same format as the
+built-in Transit engine: a one-time AES-256 key encrypted with RSA-OAEP (SHA-256), followed
+by the 32-byte private key wrapped with that AES key (AES-KWP, RFC 5649), all in base64.
+The private key never travels in clear, and a plain key in a request is refused.
+
+- A ciphertext is accepted once. To import the same key again, wrap it again.
+- The name must not exist. Import never replaces a key and never adds a version; `rotate`
+  only generates.
+- The key must be exactly 32 bytes, not zero, and below the curve order.
+- `import` has its own path, so it needs its own policy line. `create` on
+  `secp/keys/<name>` does not allow it.
+
+With OpenSSL 3, on the machine that holds the key, as 32 raw bytes in `key.bin`:
+
+```sh
+bao read -field=public_key secp/wrapping_key > wrapping.pem
+openssl rand -out aes.bin 32
+openssl pkeyutl -encrypt -pubin -inkey wrapping.pem -in aes.bin -out aes.enc \
+  -pkeyopt rsa_padding_mode:oaep -pkeyopt rsa_oaep_md:sha256 -pkeyopt rsa_mgf1_md:sha256
+openssl enc -id-aes256-wrap-pad -iv A65959A6 -K "$(xxd -p -c 64 aes.bin)" -in key.bin -out key.enc
+cat aes.enc key.enc | base64 | tr -d '\n' > ciphertext
+bao write secp/keys/<name>/import ciphertext=@ciphertext
+```
+
+Check that the address in the answer is the one you expect, then destroy every file the
+recipe made: `key.bin`, `aes.bin`, `aes.enc`, `key.enc` and `ciphertext`.
+
+- A ciphertext works once. The plugin refuses one it has already accepted, under any name,
+  also after the key it made is deleted. Destroy the files all the same.
+- This does not cover the key itself: whoever still holds `key.bin` can wrap it again and
+  import it, with a token that may import.
+- Run the recipe on a machine that only you use, offline if you can. The `openssl enc`
+  line puts the one-time AES key on a command line, where other users of the same machine
+  can read it while the command runs.
+
 ## Policies
 
 A signing service gets one key and nothing else:
@@ -89,7 +134,7 @@ path "secp/keys/evm-submitter/sign" { capabilities = ["update"] }
 path "secp/keys/evm-submitter"      { capabilities = ["read"] }
 ```
 
-With this policy it cannot create, rotate, configure, delete or list keys. See
+With this policy it cannot create, import, rotate, configure, delete or list keys. See
 [SECURITY.md](SECURITY.md) for the administrator policy.
 
 ## License

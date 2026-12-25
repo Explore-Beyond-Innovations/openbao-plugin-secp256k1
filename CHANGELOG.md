@@ -31,6 +31,28 @@ Explore-Beyond-Innovations (Apache-2.0 §4(b) notice of modifications).
 - The live job also checks rotation on Anvil, the sign-only policy, a container restart
   and a raft snapshot restore after a delete, and that no refusal holds 32 bytes of hex.
 
+**Added: wrapped import (a new binary):**
+- `POST keys/<name>/import` takes a private key wrapped to the mount's wrapping key
+  (`GET wrapping_key`), in the format of the built-in Transit engine: RSA-4096 OAEP with
+  SHA-256, then AES-KWP. Only under a new name, only as version 1, never on rotate. A
+  plain key in a request is refused, as before.
+- Zero, a value at or above the curve order, and anything but 32 bytes are refused.
+- A key record and each version carry `imported`, shown by `GET keys/<name>`. An imported
+  key stays marked for good.
+- A key name may no longer end with a dash. OpenBao's path matching already refused such a
+  name with a 404.
+- Import checks the ciphertext before the name, so a caller without a valid ciphertext
+  cannot tell a taken name from a free one.
+- The first read of the wrapping key generates it with no lock held, so signing does not
+  wait for it.
+- A ciphertext is accepted once: the plugin stores the SHA-256 of each one it accepts and
+  refuses it from then on, also after the key is deleted. The recipe now lists every file
+  to destroy.
+- New dependency, vendored: `github.com/tink-crypto/tink-go/v2` v2.6.0, of which only
+  `kwp/subtle` (one file, standard library only) is compiled in.
+- The live job imports the published web3.js test key, sends from its address on Anvil,
+  and checks that the key is in no log, raft file or snapshot.
+
 **Added (no change to the plugin's behaviour or binary):**
 - CI on every pull request: unit tests, vulnerability scan, a build-twice hash comparison
   (`make repro`), and a live job that runs the built binary in OpenBao 2.7.4 and signs
