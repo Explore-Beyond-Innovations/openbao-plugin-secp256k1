@@ -488,10 +488,18 @@ const randomDigest = () => `0x${crypto.randomBytes(32).toString('hex')}`;
   ok(importedRotated.version === 2 && importedRotated.address !== KNOWN_ADDRESS && afterImportRotate.imported === true && afterImportRotate.versions['1'].imported === true && afterImportRotate.versions['2'].imported === false,
     'rotating an imported key generates version 2; the key stays marked imported and version 2 is not');
 
-  // Pinned, and documented in SECURITY.md: a ciphertext is not single-use. Whoever holds it and may import can import the key again.
-  const importedAgain = await importKey('evm-imported-again', importedCiphertext, importer);
-  ok(importedAgain.status === 200 && importedAgain.json.data.address === KNOWN_ADDRESS && importedAgain.json.data.version === 1,
-    'the same ciphertext imports the key again under a second name (documented: destroy the ciphertext)');
+  // A ciphertext works once: not under a second name, and not after its key is deleted.
+  const usedTwice = await importKey('evm-imported-again', importedCiphertext, importer);
+  ok(usedTwice.status === 400 && errorsOf(usedTwice).includes('already been imported') && (await statusOf('GET', `${MOUNT}/keys/evm-imported-again`, { token: root })) === 404,
+    'the same ciphertext is refused under a second name (400)');
+  const ONCE = 'evm-imported-once';
+  const onceCiphertext = wrap(KNOWN_KEY);
+  ok((await importKey(ONCE, onceCiphertext, importer)).status === 200, 'the key wrapped again is a new ciphertext and imports under another name');
+  await must('POST', `${MOUNT}/keys/${ONCE}/config`, { token: root, body: { deletion_allowed: true } });
+  ok((await statusOf('DELETE', `${MOUNT}/keys/${ONCE}`, { token: root })) === 204, 'that imported key is deleted');
+  const afterDelete = [await importKey(ONCE, onceCiphertext, importer), await importKey('evm-imported-back', onceCiphertext, importer)];
+  ok(afterDelete.every((r) => r.status === 400 && errorsOf(r).includes('already been imported')) && (await statusOf('GET', `${MOUNT}/keys/${ONCE}`, { token: root })) === 404,
+    'its ciphertext cannot bring the deleted key back, under the old name or a new one (400)');
 
   // Nowhere on disk or in a log may the imported key be readable: hex, base64 or raw bytes.
   const holdsKnownKey = (buffer) => [KNOWN_KEY, Buffer.from(KNOWN_KEY.toString('hex')), Buffer.from(KNOWN_KEY.toString('hex').toUpperCase()), Buffer.from(KNOWN_KEY.toString('base64'))].some((needle) => buffer.includes(needle));

@@ -95,6 +95,7 @@ built-in Transit engine: a one-time AES-256 key encrypted with RSA-OAEP (SHA-256
 by the 32-byte private key wrapped with that AES key (AES-KWP, RFC 5649), all in base64.
 The private key never travels in clear, and a plain key in a request is refused.
 
+- A ciphertext is accepted once. To import the same key again, wrap it again.
 - The name must not exist. Import never replaces a key and never adds a version; `rotate`
   only generates.
 - The key must be exactly 32 bytes, not zero, and below the curve order.
@@ -116,9 +117,10 @@ bao write secp/keys/<name>/import ciphertext=@ciphertext
 Check that the address in the answer is the one you expect, then destroy every file the
 recipe made: `key.bin`, `aes.bin`, `aes.enc`, `key.enc` and `ciphertext`.
 
-- **The `ciphertext` file is as sensitive as the key.** It stays valid for as long as the
-  mount exists: anyone who has it and a token that may import can import the key again
-  under another name, also after you delete or retire the key.
+- A ciphertext works once. The plugin refuses one it has already accepted, under any name,
+  also after the key it made is deleted. Destroy the files all the same.
+- This does not cover the key itself: whoever still holds `key.bin` can wrap it again and
+  import it, with a token that may import.
 - Run the recipe on a machine that only you use, offline if you can. The `openssl enc`
   line puts the one-time AES key on a command line, where other users of the same machine
   can read it while the command runs.

@@ -21,6 +21,7 @@ import (
 	"crypto/sha256"
 	"crypto/x509"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/pem"
 	"errors"
 	"fmt"
@@ -33,7 +34,9 @@ import (
 
 const (
 	wrappingKeyPath = "wrapping-key"
-	wrappingKeyBits = 4096
+	// One empty entry per accepted ciphertext, named by its SHA-256. Never deleted.
+	usedCiphertextPrefix = "used-ciphertexts/"
+	wrappingKeyBits      = 4096
 	// An RSA-OAEP block is as long as the wrapping key.
 	wrappedAESKeyLength = wrappingKeyBits / 8
 )
@@ -164,8 +167,8 @@ func privateKeyFrom(keyBytes []byte) (*secp256k1.PrivateKey, error) {
 	return secp256k1.PrivKeyFromBytes(keyBytes), nil
 }
 
-// importKey stores a caller's key as version 1 of a new name. It never replaces a key and
-// never adds a version: rotation only generates.
+// importKey stores a caller's key as version 1 of a new name. It never replaces a key,
+// never adds a version (rotation only generates), and accepts each ciphertext once.
 func (b *backend) importKey(ctx context.Context, req *logical.Request, data *framework.FieldData) (*logical.Response, error) {
 	name := data.Get("name").(string)
 	if err := checkName(name); err != nil {
@@ -208,6 +211,20 @@ func (b *backend) importKey(ctx context.Context, req *logical.Request, data *fra
 	}
 	if existing != nil {
 		return badRequest("key already exists: a key can only be imported under a new name")
+	}
+	// A ciphertext works once, so a leftover copy cannot bring back a deleted key.
+	sum := sha256.Sum256(blob)
+	usedPath := usedCiphertextPrefix + hex.EncodeToString(sum[:])
+	used, err := req.Storage.Get(ctx, usedPath)
+	if err != nil {
+		return nil, fmt.Errorf("reading used ciphertexts: %w", err)
+	}
+	if used != nil {
+		return badRequest("this ciphertext has already been imported: a ciphertext works once, wrap the key again")
+	}
+	// Marked before the key is stored: a failure in between costs a re-wrap, never a reusable ciphertext.
+	if err := req.Storage.Put(ctx, &logical.StorageEntry{Key: usedPath, Value: []byte("{}")}); err != nil {
+		return nil, fmt.Errorf("storing used ciphertext: %w", err)
 	}
 
 	version := versionFrom(priv, true)

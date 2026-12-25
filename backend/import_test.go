@@ -467,3 +467,67 @@ func TestWrappingKeyGenerationHoldsNothingUp(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// A ciphertext works once: a leftover copy must not bring a key back.
+func TestImportCiphertextWorksOnce(t *testing.T) {
+	b, s := setup(t)
+	key := unhex(t, knownKey)
+	create(t, b, s, "taken")
+	ciphertext := map[string]interface{}{"ciphertext": wrap(t, b, s, key)}
+	used := func(what, name string) {
+		t.Helper()
+		resp, err := importRequest(t, b, s, name, ciphertext)
+		if msg := refused(t, what, resp, err); !strings.Contains(msg, "already been imported") {
+			t.Fatalf("%s: wrong reason: %s", what, msg)
+		}
+	}
+
+	// A refusal for a taken name does not use it up.
+	resp, err := importRequest(t, b, s, "taken", ciphertext)
+	if msg := refused(t, "onto a taken name", resp, err); !strings.Contains(msg, "already exists") {
+		t.Fatalf("wrong reason: %s", msg)
+	}
+	resp, err = importRequest(t, b, s, "first", ciphertext)
+	succeeded(t, "the first import", resp, err)
+
+	used("a second name", "second")
+	resp, err = config(t, b, s, "first", map[string]interface{}{"deletion_allowed": true})
+	succeeded(t, "config", resp, err)
+	if resp, err = call(t, b, s, logical.DeleteOperation, "keys/first", nil); err != nil || (resp != nil && resp.IsError()) {
+		t.Fatalf("delete: %v %v", resp, err)
+	}
+	used("the name of the deleted key", "first")
+	used("a new name after the delete", "third")
+	if keys := list(t, b, s); len(keys) != 1 || keys[0] != "taken" {
+		t.Fatalf("a used ciphertext stored a key: %v", keys)
+	}
+
+	// The limit: the same key wrapped again is a new ciphertext.
+	resp, err = importRequest(t, b, s, "rewrapped", map[string]interface{}{"ciphertext": wrap(t, b, s, key)})
+	if data := succeeded(t, "the key wrapped again", resp, err); data["address"] != knownAddress {
+		t.Fatalf("the re-wrapped key gave %v", data["address"])
+	}
+}
+
+// One ciphertext sent to several names at once makes one key.
+func TestImportCiphertextWorksOnceUnderLoad(t *testing.T) {
+	b, s := setup(t)
+	ciphertext := map[string]interface{}{"ciphertext": wrap(t, b, s, unhex(t, knownKey))}
+	const callers = 8
+	results := make(chan bool, callers)
+	for n := range callers {
+		go func() {
+			resp, err := b.HandleRequest(context.Background(), &logical.Request{Operation: logical.UpdateOperation, Path: fmt.Sprintf("keys/name-%d/import", n), Storage: s, Data: ciphertext})
+			results <- err == nil && resp != nil && !resp.IsError()
+		}()
+	}
+	accepted := 0
+	for range callers {
+		if <-results {
+			accepted++
+		}
+	}
+	if keys := list(t, b, s); accepted != 1 || len(keys) != 1 {
+		t.Fatalf("%d imports were accepted and %d keys stored, want one of each", accepted, len(keys))
+	}
+}
