@@ -83,6 +83,8 @@ Explore-Beyond-Innovations (Apache-2.0 §4(b) notice of modifications).
 - Every destination needs its own selector entry, and any call is the explicit entry
   `["*"]`. A config request that would leave a destination without an entry is refused,
   so changing one destination's list cannot lift the limit on another.
+- An address given twice in `allowed_selectors`, in two letter cases, is refused, so
+  `["*"]` under one spelling cannot widen the list under the other.
 - `chain_ids` takes exactly one chain id: a key signs for one chain, so a destination
   allowed on one chain is not allowed on another.
 - A transaction over 128 KB is refused.

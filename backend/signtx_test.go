@@ -402,6 +402,18 @@ func TestSelectorLimitCannotBeDroppedForADestination(t *testing.T) {
 		}
 		stillLimited("after " + what)
 	}
+	// One address in two letter cases cannot merge "*" into its list.
+	upper := "0x" + strings.ToUpper(deposit[2:])
+	for what, entries := range map[string]map[string]interface{}{
+		"any call under the other spelling":   {deposit: []interface{}{transfer}, upper: []interface{}{"*"}, other: []interface{}{approve}},
+		"a selector under the other spelling": {deposit: []interface{}{transfer}, upper: []interface{}{"0x23b872dd"}, other: []interface{}{approve}},
+	} {
+		resp, err := config(t, b, s, "k", map[string]interface{}{"allowed_selectors": entries})
+		if msg := refused(t, what, resp, err); !strings.Contains(msg, "each address given once") {
+			t.Fatalf("%s: wrong reason: %s", what, msg)
+		}
+		stillLimited("after " + what)
+	}
 	// Any call is said out loud, per destination.
 	resp, err = config(t, b, s, "k", map[string]interface{}{"allowed_selectors": map[string]interface{}{deposit: []interface{}{"*"}, other: []interface{}{approve}}})
 	succeeded(t, "config", resp, err)

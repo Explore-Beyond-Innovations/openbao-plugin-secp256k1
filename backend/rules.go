@@ -149,6 +149,11 @@ func parseSelectors(raw interface{}) (map[string][]string, bool) {
 			return nil, false
 		}
 		key := strings.ToLower(address)
+		// One address in two letter cases would merge two lists into one.
+		if _, twice := selectors[key]; twice {
+			return nil, false
+		}
+		selectors[key] = nil
 		for _, item := range list {
 			selector, isString := item.(string)
 			// "*" stands alone: next to a selector it would silently widen the list.

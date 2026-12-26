@@ -499,7 +499,7 @@ func (b *backend) configKey(ctx context.Context, req *logical.Request, data *fra
 	if raw, given := req.Data["allowed_selectors"]; given {
 		selectors, valid := parseSelectors(raw)
 		if !valid {
-			return badRequest("allowed_selectors must map an address to a list of selectors, each 0x and 8 hex characters, or to [\"*\"] for any call")
+			return badRequest("allowed_selectors must map an address to a list of selectors, each 0x and 8 hex characters, or to [\"*\"] for any call, with each address given once")
 		}
 		rules.AllowedSelectors = selectors
 	}

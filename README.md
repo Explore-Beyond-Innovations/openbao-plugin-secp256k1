@@ -87,6 +87,8 @@ hash. The caller never sends a hash, so the plugin knows what it signs.
 - `allowed_to` and `allowed_selectors` must agree: every destination has an entry, and
   there is no entry for another address. A request that would break this is refused and
   changes nothing, so give both in one request when a destination is added or removed.
+  An address may appear once in `allowed_selectors`: the same address in two letter
+  cases is refused.
 - Refused, each with a 400 that names the rule: a chain, destination or selector that is
   not on the list; a value, fee or gas limit over its cap; a contract deploy (no
   destination); a transaction with an access list; a legacy, EIP-2930 or any other type

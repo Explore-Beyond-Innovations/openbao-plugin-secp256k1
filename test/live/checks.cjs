@@ -726,6 +726,12 @@ const randomDigest = () => `0x${crypto.randomBytes(32).toString('hex')}`;
     && JSON.stringify((await must('GET', `${ruledPath}/config`, { token: root })).data) === JSON.stringify(readRules),
   'a selector list that leaves a destination out, or an empty one, is refused (400), and the destination stays limited');
 
+  // The same address in two letter cases cannot merge "*" into the destination's list.
+  const twice = await bao('POST', `${ruledPath}/config`, { token: root, body: { allowed_selectors: { [contract.toLowerCase()]: [SELECTOR], [`0x${contract.slice(2).toUpperCase()}`]: ['*'], [dead]: ['*'] } } });
+  ok(twice.status === 400 && errorsOf(twice).includes('each address given once') && (await refusedTx(otherCall, 'allowed_selectors:'))
+    && JSON.stringify((await must('GET', `${ruledPath}/config`, { token: root })).data) === JSON.stringify(readRules),
+  'an address given twice in two letter cases is refused (400), and the destination stays limited');
+
   // 200 random transactions inside the rules: the signature recovers to the key over viem's hash of the same bytes.
   const pick = (n) => crypto.randomInt(0, n);
   const below = (cap) => (BigInt(`0x${crypto.randomBytes(16).toString('hex')}`) % (cap + 1n));
