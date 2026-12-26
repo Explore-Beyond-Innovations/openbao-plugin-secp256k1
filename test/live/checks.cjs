@@ -713,6 +713,10 @@ const randomDigest = () => `0x${crypto.randomBytes(32).toString('hex')}`;
   }
   ok(unsignedBytes[0] === 2 && (await signTx(v.serializeTransaction(base))).status === 200, 'the transaction those cases were made from signs');
 
+  const twoChains = await bao('POST', `${ruledPath}/config`, { token: root, body: { chain_ids: [1, anvil.id] } });
+  ok(twoChains.status === 400 && errorsOf(twoChains).includes('takes one chain id') && (await refusedTx(v.serializeTransaction({ ...base, chainId: 1 }), 'chain_ids:')),
+    'a second chain id is refused (400): a key signs for one chain');
+
   // No config request can drop one destination's selector limit by naming only the other.
   const otherCall = v.serializeTransaction({ ...base, to: contract, value: 0n, data: '0x095ea7b3' });
   const dropOne = await bao('POST', `${ruledPath}/config`, { token: root, body: { allowed_selectors: { [dead]: ['*'] } } });

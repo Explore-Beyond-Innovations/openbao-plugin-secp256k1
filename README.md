@@ -69,7 +69,7 @@ hash. The caller never sends a hash, so the plugin knows what it signs.
 
   | Rule | Meaning |
   | --- | --- |
-  | `chain_ids` | The chains the key signs for. |
+  | `chain_ids` | The chain the key signs for: a list of exactly one chain id. |
   | `allowed_to` | The destination addresses the key signs for. |
   | `allowed_selectors` | For each destination, the 4-byte selectors its call data may start with, or `["*"]` for any call. Every address in `allowed_to` needs an entry. |
   | `max_value_wei` | The highest value of one transaction. `0` means no value at all. |
@@ -79,6 +79,11 @@ hash. The caller never sends a hash, so the plugin knows what it signs.
 - **A rule that is not set refuses.** A new key signs nothing through `sign-tx` until all
   six rules are set on purpose. Each rule given to `config` replaces that rule whole; a
   list set to empty is not set again.
+- **A key signs for one chain.** The destinations and caps are for that chain only: the
+  same address can be a different contract on another chain. For two chains, make two
+  keys. Their addresses differ, as they should: each is funded and given its roles on
+  its own chain. To use one address on two chains, import the same private key under
+  two names, wrapped once for each name; both keys are then marked `imported`.
 - `allowed_to` and `allowed_selectors` must agree: every destination has an entry, and
   there is no entry for another address. A request that would break this is refused and
   changes nothing, so give both in one request when a destination is added or removed.

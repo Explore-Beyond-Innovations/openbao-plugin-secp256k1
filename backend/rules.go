@@ -37,6 +37,7 @@ const anyCall = "*"
 // signRules says what sign-tx may sign for a key. Every rule must be set before anything
 // is signed: an unset rule refuses, it does not allow.
 type signRules struct {
+	// One id: a key signs for one chain.
 	ChainIDs []uint64 `json:"chain_ids"`
 	// Lower-case, 0x-prefixed.
 	AllowedTo []string `json:"allowed_to"`
@@ -216,7 +217,7 @@ func (r *signRules) refusal(tx *unsignedTx) string {
 		chainAllowed = chainAllowed || id == tx.ChainID
 	}
 	if !chainAllowed {
-		return "chain_ids: the transaction's chain is not on the list"
+		return "chain_ids: the transaction is for another chain"
 	}
 	to := "0x" + hex.EncodeToString(tx.To)
 	if !contains(r.AllowedTo, to) {

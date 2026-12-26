@@ -90,7 +90,7 @@ func paths(b *backend) []*framework.Path {
 				"exportable":       {Type: framework.TypeBool, Description: "Whether the key may be exported. It can be turned on and never off."},
 				"allow_raw_digest": {Type: framework.TypeBool, Description: "Whether the sign path may sign a bare 32-byte digest. Off by default."},
 				// The rules are read strictly from the request by the handler.
-				"chain_ids":           {Type: framework.TypeCommaStringSlice, Description: "Chain ids sign-tx may sign for."},
+				"chain_ids":           {Type: framework.TypeCommaStringSlice, Description: "The one chain id sign-tx signs for, as a list of one."},
 				"allowed_to":          {Type: framework.TypeCommaStringSlice, Description: "Destination addresses sign-tx may sign for."},
 				"allowed_selectors":   {Type: framework.TypeMap, Description: "For each destination, the 4-byte selectors its call data may start with, or [\"*\"] for any call: {address: [selector]}. Every address in allowed_to needs an entry."},
 				"max_value_wei":       {Type: framework.TypeString, Description: "Highest value of one transaction, in wei, as decimal digits."},

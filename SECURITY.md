@@ -77,6 +77,9 @@ Report vulnerabilities privately through the repository's security advisories ("
   transaction, decodes it strictly, and refuses it unless the chain, the destination, the
   selector, the value, the fee per gas and the gas limit all pass the key's rules. A rule
   that is not set refuses, so a new key signs nothing until every rule is set on purpose.
+  A key signs for one chain: the destinations and caps are checked for that chain only,
+  because the same address can be a different contract on another chain. An address
+  that must act on two chains is two keys, each with its own rules.
   Every destination has its own selector entry: a config request that would leave one
   without an entry is refused, and "any call" has to be written out as `["*"]`. Contract
   deploys, access lists, already signed transactions, transactions over 128 KB and every

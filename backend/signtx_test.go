@@ -110,7 +110,7 @@ func (tx testTx) hex() string {
 
 func testRules() map[string]interface{} {
 	return map[string]interface{}{
-		"chain_ids":           []interface{}{json.Number("1"), json.Number("11155111")},
+		"chain_ids":           []interface{}{json.Number("11155111")},
 		"allowed_to":          []interface{}{"0x00000000219ab540356cBB839Cbe05303d7705Fa", other},
 		"allowed_selectors":   map[string]interface{}{"0x00000000219ab540356cBB839Cbe05303d7705Fa": []interface{}{transfer, "0x095EA7B3"}, other: []interface{}{"*"}},
 		"max_value_wei":       oneEther,
@@ -198,7 +198,6 @@ func TestSignTx(t *testing.T) {
 		"fee at the cap":              func(tx *testTx) { tx.fee = fiftyGwei },
 		"gas at the cap":              func(tx *testTx) { tx.gas = "300000" },
 		"zero value, nonce and tip":   func(tx *testTx) { tx.value, tx.nonce, tx.tip = "0", "0", "0" },
-		"the other chain":             func(tx *testTx) { tx.chain = "1" },
 		"the other selector":          func(tx *testTx) { tx.data = approve },
 		"a destination with any call": func(tx *testTx) { tx.to, tx.data = other, "0xdeadbeef01" },
 		"no data":                     func(tx *testTx) { tx.to, tx.data = other, "0x" },
@@ -229,6 +228,7 @@ func TestSignTxRefusals(t *testing.T) {
 		reason string
 	}{
 		"wrong chain":                        {func(tx *testTx) { tx.chain = "5" }, "chain_ids:"},
+		"mainnet with a key for Sepolia":     {func(tx *testTx) { tx.chain = "1" }, "chain_ids:"},
 		"destination not on the list":        {func(tx *testTx) { tx.to = "0x2222222222222222222222222222222222222222" }, "allowed_to:"},
 		"selector not on the list":           {func(tx *testTx) { tx.data = "0x23b872dd" + strings.Repeat("00", 60) }, "allowed_selectors:"},
 		"data shorter than a selector":       {func(tx *testTx) { tx.data = "0xa9059c" }, "allowed_selectors:"},
@@ -477,7 +477,7 @@ func TestRulesConfig(t *testing.T) {
 	answer := succeeded(t, "config", resp, err)
 	want := map[string]interface{}{
 		"name": "k", "min_version": 1, "deletion_allowed": false, "exportable": false, "allow_raw_digest": false,
-		"chain_ids": []string{"1", "11155111"}, "allowed_to": []string{deposit, other},
+		"chain_ids": []string{"11155111"}, "allowed_to": []string{deposit, other},
 		"allowed_selectors": map[string]interface{}{deposit: []string{transfer, approve}, other: []string{"*"}},
 		"max_value_wei":     oneEther, "max_fee_per_gas_wei": fiftyGwei, "max_gas": "300000",
 	}
@@ -488,9 +488,9 @@ func TestRulesConfig(t *testing.T) {
 	read(t, b, s, "k")
 
 	// The forms the CLI sends, and one rule replaced whole while the others stay.
-	resp, err = config(t, b, s, "k", map[string]interface{}{"chain_ids": "10, 8453", "allowed_to": other, "allowed_selectors": map[string]interface{}{other: "0xDEADBEEF"}, "max_gas": "21000", "max_value_wei": float64(5)})
+	resp, err = config(t, b, s, "k", map[string]interface{}{"chain_ids": " 8453 ", "allowed_to": other, "allowed_selectors": map[string]interface{}{other: "0xDEADBEEF"}, "max_gas": "21000", "max_value_wei": float64(5)})
 	answer = succeeded(t, "config", resp, err)
-	want["chain_ids"], want["allowed_to"], want["max_gas"], want["max_value_wei"] = []string{"10", "8453"}, []string{other}, "21000", "5"
+	want["chain_ids"], want["allowed_to"], want["max_gas"], want["max_value_wei"] = []string{"8453"}, []string{other}, "21000", "5"
 	want["allowed_selectors"] = map[string]interface{}{other: []string{"0xdeadbeef"}}
 	if !reflect.DeepEqual(answer, want) {
 		t.Fatalf("config answered %v", answer)
@@ -504,6 +504,9 @@ func TestRulesConfig(t *testing.T) {
 	}
 
 	for what, bad := range map[string]map[string]interface{}{
+		"two chain ids":                                     {"chain_ids": []interface{}{json.Number("1"), json.Number("11155111")}},
+		"two chain ids from the CLI":                        {"chain_ids": "10, 8453"},
+		"the same chain id twice":                           {"chain_ids": "8453,8453"},
 		"chain id 0":                                        {"chain_ids": []interface{}{0}},
 		"a negative chain id":                               {"chain_ids": "-1"},
 		"a chain id with a fraction":                        {"chain_ids": []interface{}{1.5}},

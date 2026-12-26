@@ -483,6 +483,10 @@ func (b *backend) configKey(ctx context.Context, req *logical.Request, data *fra
 		if !valid {
 			return badRequest("chain_ids must be a list of whole numbers, 1 or more")
 		}
+		// The destinations and caps hold for one chain: the same address can be another contract elsewhere.
+		if len(ids) > 1 {
+			return badRequest("chain_ids takes one chain id: a key signs for one chain")
+		}
 		rules.ChainIDs = ids
 	}
 	if raw, given := req.Data["allowed_to"]; given {
