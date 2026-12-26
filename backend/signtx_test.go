@@ -16,6 +16,7 @@ package backend
 
 import (
 	"bytes"
+	"context"
 	"encoding/hex"
 	"encoding/json"
 	"math/big"
@@ -111,7 +112,7 @@ func testRules() map[string]interface{} {
 	return map[string]interface{}{
 		"chain_ids":           []interface{}{json.Number("1"), json.Number("11155111")},
 		"allowed_to":          []interface{}{"0x00000000219ab540356cBB839Cbe05303d7705Fa", other},
-		"allowed_selectors":   map[string]interface{}{"0x00000000219ab540356cBB839Cbe05303d7705Fa": []interface{}{transfer, "0x095EA7B3"}},
+		"allowed_selectors":   map[string]interface{}{"0x00000000219ab540356cBB839Cbe05303d7705Fa": []interface{}{transfer, "0x095EA7B3"}, other: []interface{}{"*"}},
 		"max_value_wei":       oneEther,
 		"max_fee_per_gas_wei": fiftyGwei,
 		"max_gas":             json.Number("300000"),
@@ -152,8 +153,16 @@ func signedBy(t *testing.T, b *backend, s logical.Storage, name string, version 
 func txRefused(t *testing.T, b *backend, s logical.Storage, name string, version interface{}, txHex, reason string) {
 	t.Helper()
 	resp, err := signTxRequest(t, b, s, name, map[string]interface{}{"transaction": txHex, "version": version})
-	if msg := refused(t, "sign-tx", resp, err); !strings.Contains(msg, reason) {
+	msg := refused(t, "sign-tx", resp, err)
+	if !strings.Contains(msg, reason) {
 		t.Fatalf("wrong reason: got %q, want it to hold %q", msg, reason)
+	}
+	// A refusal never repeats any part of the transaction, the destination included.
+	body := strings.ToLower(strings.TrimPrefix(txHex, "0x"))
+	for i := 0; i+16 <= len(body); i++ {
+		if strings.Contains(strings.ToLower(msg), body[i:i+16]) {
+			t.Fatalf("the refusal repeats part of the transaction: %s", msg)
+		}
 	}
 }
 
@@ -191,14 +200,14 @@ func TestSignTx(t *testing.T) {
 		"zero value, nonce and tip":   func(tx *testTx) { tx.value, tx.nonce, tx.tip = "0", "0", "0" },
 		"the other chain":             func(tx *testTx) { tx.chain = "1" },
 		"the other selector":          func(tx *testTx) { tx.data = approve },
-		"a destination with no list":  func(tx *testTx) { tx.to, tx.data = other, "0xdeadbeef01" },
+		"a destination with any call": func(tx *testTx) { tx.to, tx.data = other, "0xdeadbeef01" },
 		"no data":                     func(tx *testTx) { tx.to, tx.data = other, "0x" },
 		"one byte of data below 0x80": func(tx *testTx) { tx.to, tx.data = other, "0x7f" },
 		"one byte of data from 0x80":  func(tx *testTx) { tx.to, tx.data = other, "0x80" },
 		"55 bytes of data":            func(tx *testTx) { tx.to, tx.data = other, "0x"+strings.Repeat("ab", 55) },
 		"56 bytes of data":            func(tx *testTx) { tx.to, tx.data = other, "0x"+strings.Repeat("ab", 56) },
 		"a proof-sized call (15 KB)":  func(tx *testTx) { tx.data = transfer + strings.Repeat("cd", 15000) },
-		"a transaction over 64 KB":    func(tx *testTx) { tx.data = transfer + strings.Repeat("cd", 70000) },
+		"a transaction of 128 KB":     func(tx *testTx) { tx.data = transfer + strings.Repeat("cd", maxTxBytes-len(mustHex(viemTx))+56) },
 		"a nonce of eight bytes":      func(tx *testTx) { tx.nonce = "18446744073709551615" },
 		"a tip of thirty-two bytes":   func(tx *testTx) { tx.tip = maxUint256.String() },
 	} {
@@ -227,6 +236,7 @@ func TestSignTxRefusals(t *testing.T) {
 		"value over the cap":                 {func(tx *testTx) { tx.value = "1000000000000000001" }, "max_value_wei:"},
 		"fee over the cap":                   {func(tx *testTx) { tx.fee = "50000000001" }, "max_fee_per_gas_wei:"},
 		"gas over the cap":                   {func(tx *testTx) { tx.gas = "300001" }, "max_gas:"},
+		"a transaction over 128 KB":          {func(tx *testTx) { tx.data = transfer + strings.Repeat("cd", maxTxBytes-len(mustHex(viemTx))+57) }, "transaction size:"},
 		"a contract deploy":                  {func(tx *testTx) { tx.to = "0x" }, "contract deploy:"},
 		"a destination of 19 bytes":          {func(tx *testTx) { tx.to = deposit[:40] }, notCanonical},
 		"a destination of 21 bytes":          {func(tx *testTx) { tx.to = deposit + "00" }, notCanonical},
@@ -318,20 +328,32 @@ func TestSignTxNeedsEveryRule(t *testing.T) {
 		create(t, b, s, name)
 		rules := testRules()
 		delete(rules, missing)
-		delete(rules, "allowed_selectors")
+		if missing == "allowed_to" {
+			delete(rules, "allowed_selectors")
+		}
 		resp, err := config(t, b, s, name, rules)
 		succeeded(t, "config", resp, err)
 		txRefused(t, b, s, name, 1, viemTx, missing+" is not set")
 	}
-	// The selectors are the one optional rule.
+	// A destination with no selector entry cannot be stored, and one found in storage signs nothing.
 	create(t, b, s, "no-selectors")
 	rules := testRules()
 	delete(rules, "allowed_selectors")
 	resp, err := config(t, b, s, "no-selectors", rules)
+	if msg := refused(t, "destinations with no selector entries", resp, err); !strings.Contains(msg, "an entry for every address") {
+		t.Fatalf("wrong reason: %s", msg)
+	}
+	resp, err = config(t, b, s, "no-selectors", testRules())
 	succeeded(t, "config", resp, err)
+	record := storedRecord(t, s, "no-selectors")
+	delete(record.Rules.AllowedSelectors, other)
+	if err := store(context.Background(), s, "no-selectors", record); err != nil {
+		t.Fatal(err)
+	}
 	tx := allowedTx()
-	tx.data = "0x23b872dd"
-	signedBy(t, b, s, "no-selectors", 1, tx.hex(), storedRecord(t, s, "no-selectors").Versions[1].Address)
+	tx.to, tx.data = other, "0x"
+	txRefused(t, b, s, "no-selectors", 1, tx.hex(), "allowed_selectors: the destination has no entry")
+	signedBy(t, b, s, "no-selectors", 1, viemTx, record.Versions[1].Address)
 
 	// A list set back to empty refuses again; a cap of zero is a cap, not "not set".
 	first := ruled(t, b, s, "k")
@@ -344,6 +366,50 @@ func TestSignTxNeedsEveryRule(t *testing.T) {
 	resp, err = config(t, b, s, "k", map[string]interface{}{"allowed_selectors": map[string]interface{}{}, "allowed_to": []interface{}{}})
 	succeeded(t, "config", resp, err)
 	txRefused(t, b, s, "k", 1, tx.hex(), "allowed_to is not set")
+}
+
+// Each destination keeps its own limit: no config request can drop it for one of them.
+func TestSelectorLimitCannotBeDroppedForADestination(t *testing.T) {
+	b, s := setup(t)
+	address := create(t, b, s, "k")
+	rules := testRules()
+	rules["allowed_selectors"] = map[string]interface{}{deposit: []interface{}{transfer}, other: []interface{}{approve}}
+	resp, err := config(t, b, s, "k", rules)
+	succeeded(t, "config", resp, err)
+	toDeposit := func(data string) string {
+		tx := allowedTx()
+		tx.data = data
+		return tx.hex()
+	}
+	stillLimited := func(when string) {
+		t.Helper()
+		txRefused(t, b, s, "k", 1, toDeposit("0x23b872dd"), "allowed_selectors:")
+		txRefused(t, b, s, "k", 1, toDeposit("0x"), "allowed_selectors:")
+		signedBy(t, b, s, "k", 1, toDeposit(transfer), address)
+		if got := readConfig(t, b, s, "k")["allowed_selectors"]; !reflect.DeepEqual(got, map[string]interface{}{deposit: []string{transfer}, other: []string{approve}}) {
+			t.Fatalf("%s: the selectors read %v", when, got)
+		}
+	}
+	stillLimited("at the start")
+	for what, request := range map[string]map[string]interface{}{
+		"a list for the other destination only": {"allowed_selectors": map[string]interface{}{other: []interface{}{"0x23b872dd"}}},
+		"an empty map":                          {"allowed_selectors": map[string]interface{}{}},
+		"a third destination with no entry":     {"allowed_to": []interface{}{deposit, other, "0x2222222222222222222222222222222222222222"}},
+	} {
+		resp, err := config(t, b, s, "k", request)
+		if msg := refused(t, what, resp, err); !strings.Contains(msg, "an entry for every address") {
+			t.Fatalf("%s: wrong reason: %s", what, msg)
+		}
+		stillLimited("after " + what)
+	}
+	// Any call is said out loud, per destination.
+	resp, err = config(t, b, s, "k", map[string]interface{}{"allowed_selectors": map[string]interface{}{deposit: []interface{}{"*"}, other: []interface{}{approve}}})
+	succeeded(t, "config", resp, err)
+	signedBy(t, b, s, "k", 1, toDeposit("0x23b872dd"), address)
+	signedBy(t, b, s, "k", 1, toDeposit("0x"), address)
+	tx := allowedTx()
+	tx.to, tx.data = other, "0x23b872dd"
+	txRefused(t, b, s, "k", 1, tx.hex(), "allowed_selectors:")
 }
 
 func TestRawDigestIsOffByDefault(t *testing.T) {
@@ -412,7 +478,7 @@ func TestRulesConfig(t *testing.T) {
 	want := map[string]interface{}{
 		"name": "k", "min_version": 1, "deletion_allowed": false, "exportable": false, "allow_raw_digest": false,
 		"chain_ids": []string{"1", "11155111"}, "allowed_to": []string{deposit, other},
-		"allowed_selectors": map[string]interface{}{deposit: []string{transfer, approve}},
+		"allowed_selectors": map[string]interface{}{deposit: []string{transfer, approve}, other: []string{"*"}},
 		"max_value_wei":     oneEther, "max_fee_per_gas_wei": fiftyGwei, "max_gas": "300000",
 	}
 	if !reflect.DeepEqual(answer, want) || !reflect.DeepEqual(readConfig(t, b, s, "k"), want) {
@@ -438,34 +504,41 @@ func TestRulesConfig(t *testing.T) {
 	}
 
 	for what, bad := range map[string]map[string]interface{}{
-		"chain id 0":                                     {"chain_ids": []interface{}{0}},
-		"a negative chain id":                            {"chain_ids": "-1"},
-		"a chain id with a fraction":                     {"chain_ids": []interface{}{1.5}},
-		"a chain id with a leading zero":                 {"chain_ids": "01"},
-		"a chain id over 64 bits":                        {"chain_ids": "18446744073709551616"},
-		"chain ids that are a number":                    {"chain_ids": 1},
-		"a chain id that is a word":                      {"chain_ids": []interface{}{"sepolia"}},
-		"an address too short":                           {"allowed_to": []interface{}{deposit[:40]}},
-		"an address with no 0x":                          {"allowed_to": deposit[2:] + "00"},
-		"an address that is a number":                    {"allowed_to": []interface{}{1}},
-		"addresses that are a map":                       {"allowed_to": map[string]interface{}{deposit: true}},
-		"selectors for an unlisted address":              {"allowed_selectors": map[string]interface{}{deposit: []interface{}{transfer}}},
-		"a selector too long":                            {"allowed_selectors": map[string]interface{}{other: []interface{}{transfer + "00"}}},
-		"an empty selector list":                         {"allowed_selectors": map[string]interface{}{other: []interface{}{}}},
-		"selectors under a bad address":                  {"allowed_selectors": map[string]interface{}{"0x12": []interface{}{transfer}}},
-		"selectors that are a list":                      {"allowed_selectors": []interface{}{transfer}},
-		"selectors that are not JSON":                    {"allowed_selectors": "transfer"},
-		"a destination removed from under its selectors": {"allowed_to": []interface{}{deposit}},
-		"a negative cap":                                 {"max_value_wei": "-1"},
-		"a cap in hex":                                   {"max_value_wei": "0x10"},
-		"a cap with a fraction":                          {"max_fee_per_gas_wei": 1.5},
-		"a cap in scientific notation":                   {"max_fee_per_gas_wei": "1e18"},
-		"a cap over 256 bits":                            {"max_value_wei": new(big.Int).Add(maxUint256, big.NewInt(1)).String()},
-		"a cap that is true":                             {"max_value_wei": true},
-		"a float too large to be exact":                  {"max_value_wei": float64(1 << 60)},
-		"max_gas of zero":                                {"max_gas": "0"},
-		"max_gas over 64 bits":                           {"max_gas": "18446744073709551616"},
-		"a bad rule next to a good one":                  {"max_gas": "5", "chain_ids": "x"},
+		"chain id 0":                                        {"chain_ids": []interface{}{0}},
+		"a negative chain id":                               {"chain_ids": "-1"},
+		"a chain id with a fraction":                        {"chain_ids": []interface{}{1.5}},
+		"a chain id with a leading zero":                    {"chain_ids": "01"},
+		"a chain id over 64 bits":                           {"chain_ids": "18446744073709551616"},
+		"chain ids that are a number":                       {"chain_ids": 1},
+		"a chain id that is a word":                         {"chain_ids": []interface{}{"sepolia"}},
+		"a short address with its own entry":                {"allowed_to": []interface{}{deposit[:40]}, "allowed_selectors": map[string]interface{}{deposit[:40]: []interface{}{"*"}}},
+		"an address with no 0x and its own entry":           {"allowed_to": []interface{}{deposit[2:] + "00"}, "allowed_selectors": map[string]interface{}{deposit[2:] + "00": []interface{}{"*"}}},
+		"an address too short":                              {"allowed_to": []interface{}{deposit[:40]}},
+		"an address with no 0x":                             {"allowed_to": deposit[2:] + "00"},
+		"an address that is a number":                       {"allowed_to": []interface{}{1}},
+		"addresses that are a map":                          {"allowed_to": map[string]interface{}{deposit: true}},
+		"an empty selector map over a destination":          {"allowed_selectors": map[string]interface{}{}},
+		"a destination added with no selector entry":        {"allowed_to": []interface{}{other, deposit}},
+		"any call next to a selector":                       {"allowed_selectors": map[string]interface{}{other: []interface{}{"*", transfer}}},
+		"any call twice":                                    {"allowed_selectors": map[string]interface{}{other: []interface{}{"*", "*"}}},
+		"an entry for an address that is not a destination": {"allowed_selectors": map[string]interface{}{other: []interface{}{"*"}, deposit: []interface{}{transfer}}},
+		"selectors for an unlisted address":                 {"allowed_selectors": map[string]interface{}{deposit: []interface{}{transfer}}},
+		"a selector too long":                               {"allowed_selectors": map[string]interface{}{other: []interface{}{transfer + "00"}}},
+		"an empty selector list":                            {"allowed_selectors": map[string]interface{}{other: []interface{}{}}},
+		"selectors under a bad address":                     {"allowed_selectors": map[string]interface{}{"0x12": []interface{}{transfer}}},
+		"selectors that are a list":                         {"allowed_selectors": []interface{}{transfer}},
+		"selectors that are not JSON":                       {"allowed_selectors": "transfer"},
+		"a destination removed from under its selectors":    {"allowed_to": []interface{}{deposit}},
+		"a negative cap":                                    {"max_value_wei": "-1"},
+		"a cap in hex":                                      {"max_value_wei": "0x10"},
+		"a cap with a fraction":                             {"max_fee_per_gas_wei": 1.5},
+		"a cap in scientific notation":                      {"max_fee_per_gas_wei": "1e18"},
+		"a cap over 256 bits":                               {"max_value_wei": new(big.Int).Add(maxUint256, big.NewInt(1)).String()},
+		"a cap that is true":                                {"max_value_wei": true},
+		"a float too large to be exact":                     {"max_value_wei": float64(1 << 60)},
+		"max_gas of zero":                                   {"max_gas": "0"},
+		"max_gas over 64 bits":                              {"max_gas": "18446744073709551616"},
+		"a bad rule next to a good one":                     {"max_gas": "5", "chain_ids": "x"},
 	} {
 		resp, err := config(t, b, s, "k", bad)
 		if resp != nil && !resp.IsError() {

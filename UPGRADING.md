@@ -34,7 +34,10 @@ the server talks to plugins, so check the plugin against the new version before 
    Going back to an earlier build has one side effect: that build does not know the
    fields added since (`exportable`, `allow_raw_digest`, the sign-tx rules) and drops them
    on any write to a key (a rotate or a config change). A key that lost its rules signs
-   nothing through `sign-tx` until they are set again. Such a key reads `exportable: false` afterwards, even if it was exported. While
+   nothing through `sign-tx` until they are set again. And while an earlier build is
+   registered, `sign-tx` does not exist (404), and any token with the `sign` path gets any
+   digest signed, whatever `allow_raw_digest` says: that build does not know the switch.
+   Before going back, take the `sign` path away from every token that should not have it. Such a key reads `exportable: false` afterwards, even if it was exported. While
    an older build is registered, do not write to an exportable key; if one was written,
    set `exportable` again after returning to this build.
 

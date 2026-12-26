@@ -42,6 +42,8 @@ import (
 const (
 	keysPrefix    = "keys/"
 	maxNameLength = 64
+	// 128 KB, the size above which nodes refuse a transaction.
+	maxTxBytes = 128 * 1024
 )
 
 var (
@@ -493,12 +495,13 @@ func (b *backend) configKey(ctx context.Context, req *logical.Request, data *fra
 	if raw, given := req.Data["allowed_selectors"]; given {
 		selectors, valid := parseSelectors(raw)
 		if !valid {
-			return badRequest("allowed_selectors must map an address to a list of selectors, each 0x and 8 hex characters, at least one")
+			return badRequest("allowed_selectors must map an address to a list of selectors, each 0x and 8 hex characters, or to [\"*\"] for any call")
 		}
 		rules.AllowedSelectors = selectors
 	}
-	if _, found := rules.selectorsWithoutDestination(); found {
-		return badRequest("allowed_selectors names an address that is not in allowed_to")
+	// Checked on the result, so no request can leave a destination without its limit.
+	if !rules.selectorsMatchDestinations() {
+		return badRequest("allowed_selectors must have an entry for every address in allowed_to, and for no other: give both in one request")
 	}
 	for field, into := range map[string]*string{"max_value_wei": &rules.MaxValueWei, "max_fee_per_gas_wei": &rules.MaxFeePerGasWei} {
 		if raw, given := req.Data[field]; given {
@@ -651,6 +654,10 @@ func (b *backend) signTx(ctx context.Context, req *logical.Request, data *framew
 	txHex, _ := req.Data["transaction"].(string)
 	if !txPattern.MatchString(txHex) {
 		return badRequest("transaction must be the unsigned transaction as 0x-prefixed hex")
+	}
+	// Nodes refuse a larger transaction, so a signature over one is of no use to the caller.
+	if len(txHex) > 2+2*maxTxBytes {
+		return badRequest("transaction size: a transaction over %d bytes is refused", maxTxBytes)
 	}
 	raw, err := hex.DecodeString(txHex[2:])
 	if err != nil {

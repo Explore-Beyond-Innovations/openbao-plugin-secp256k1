@@ -77,9 +77,15 @@ Explore-Beyond-Innovations (Apache-2.0 §4(b) notice of modifications).
 - `POST keys/<name>/sign-tx` takes `{transaction, version}`: the unsigned EIP-1559
   transaction as `0x` hex, as viem's `serializeTransaction` gives it. It answers
   `{r, s, y_parity, version, address}`.
-- Rules in the key's config: `chain_ids`, `allowed_to`, `allowed_selectors` (optional, per
+- Rules in the key's config: `chain_ids`, `allowed_to`, `allowed_selectors` (per
   destination), `max_value_wei`, `max_fee_per_gas_wei`, `max_gas`. A rule that is not set
-  refuses: a key signs nothing through `sign-tx` until all five required rules are set.
+  refuses: a key signs nothing through `sign-tx` until every rule is set.
+- Every destination needs its own selector entry, and any call is the explicit entry
+  `["*"]`. A config request that would leave a destination without an entry is refused,
+  so changing one destination's list cannot lift the limit on another.
+- A transaction over 128 KB is refused.
+- The recommended policy for turning export on now allows the `exportable` parameter
+  only, so that token cannot change the signing rules.
 - A refusal is a 400 that names the rule. Also refused: a contract deploy, an access
   list, a signed transaction, and every type but EIP-1559 (type 2).
 - The decoder is strict: trailing bytes, a leading zero in a number and any other

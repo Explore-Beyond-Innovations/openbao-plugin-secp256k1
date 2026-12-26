@@ -608,10 +608,13 @@ const randomDigest = () => `0x${crypto.randomBytes(32).toString('hex')}`;
   ok((await statusOf('POST', ceremonyConfig, { token: ceremony, body: { exportable: true } })) === 403 && (await statusOf('POST', ceremonyConfig, { token: ceremony, body: { exportable: false } })) === 403
     && (await notExportable(CEREMONY, root)), 'the ceremony token cannot send exportable to config (403), and the key stays not exportable');
   // Turning export on is its own policy, on its own token; added to the ceremony policy, the denial still wins.
-  await must('PUT', 'sys/policies/acl/export-on', { token: root, body: { policy: `path "${MOUNT}/keys/${CEREMONY}/config" { capabilities = ["update"] }\n` } });
+  await must('PUT', 'sys/policies/acl/export-on', { token: root, body: { policy: `path "${MOUNT}/keys/${CEREMONY}/config" { capabilities = ["update"] allowed_parameters = { "exportable" = [] } }\n` } });
   const ceremonyAndOn = (await must('POST', 'auth/token/create', { token: root, body: { policies: ['ceremony', 'export-on'], no_default_policy: true } })).auth.client_token;
   ok((await statusOf('POST', ceremonyConfig, { token: ceremonyAndOn, body: { exportable: true } })) === 403 && (await notExportable(CEREMONY, root)), 'a token with the ceremony policy and the export-on policy still cannot turn exportable on (403)');
   const exportOn = await tokenFor('export-on');
+  ok((await statusOf('POST', ceremonyConfig, { token: exportOn, body: { allow_raw_digest: true } })) === 403 && (await statusOf('POST', ceremonyConfig, { token: exportOn, body: { exportable: true, max_gas: 1 } })) === 403
+    && (await statusOf('POST', ceremonyConfig, { token: exportOn, body: { allowed_to: [], allowed_selectors: {} } })) === 403 && (await notExportable(CEREMONY, root)),
+  'the export-on token cannot change the signing rules or turn bare-digest signing on (403)');
   ok((await statusOf('POST', ceremonyConfig, { token: exportOn, body: { exportable: true } })) === 200 && (await readKey(CEREMONY)).exportable === true
     && (await statusOf('GET', exportPath(CEREMONY, 1), { token: exportOn })) === 403, 'the export-on token turns exportable on, and cannot export (403)');
 
@@ -644,14 +647,14 @@ const randomDigest = () => `0x${crypto.randomBytes(32).toString('hex')}`;
   const refusedTx = async (transaction, reason, opts) => { const r = await signTx(transaction, opts); return r.status === 400 && errorsOf(r).includes(reason); };
 
   ok(await refusedTx(v.serializeTransaction(base), 'chain_ids is not set'), 'a key with no rules refuses every sign-tx (400)');
-  const rules = { chain_ids: [anvil.id], allowed_to: [dead, contract], allowed_selectors: { [contract]: [SELECTOR] }, max_value_wei: CAPS.value.toString(), max_fee_per_gas_wei: CAPS.fee.toString(), max_gas: Number(CAPS.gas) };
+  const rules = { chain_ids: [anvil.id], allowed_to: [dead, contract], allowed_selectors: { [contract]: [SELECTOR], [dead]: ['*'] }, max_value_wei: CAPS.value.toString(), max_fee_per_gas_wei: CAPS.fee.toString(), max_gas: Number(CAPS.gas) };
   ok((await statusOf('POST', `${ruledPath}/config`, { token: txSigner, body: rules })) === 403 && (await statusOf('POST', `${ruledPath}/config`, { token: txSigner, body: { allow_raw_digest: true } })) === 403
     && (await statusOf('GET', `${ruledPath}/config`, { token: txSigner })) === 403 && (await refusedTx(v.serializeTransaction(base), 'chain_ids is not set')),
   'the sign-tx token cannot set or read the rules (403), and they stay not set');
   const setRules = (await must('POST', `${ruledPath}/config`, { token: root, body: rules })).data;
   const readRules = (await must('GET', `${ruledPath}/config`, { token: root })).data;
   ok(onlyFields(setRules, ...CONFIG_FIELDS) && JSON.stringify(setRules) === JSON.stringify(readRules) && JSON.stringify(readRules.chain_ids) === JSON.stringify([String(anvil.id)])
-    && JSON.stringify(readRules.allowed_to) === JSON.stringify([dead.toLowerCase(), contract.toLowerCase()]) && JSON.stringify(readRules.allowed_selectors) === JSON.stringify({ [contract.toLowerCase()]: [SELECTOR] })
+    && JSON.stringify(readRules.allowed_to) === JSON.stringify([dead.toLowerCase(), contract.toLowerCase()]) && JSON.stringify(readRules.allowed_selectors[contract.toLowerCase()]) === JSON.stringify([SELECTOR]) && JSON.stringify(readRules.allowed_selectors[dead.toLowerCase()]) === JSON.stringify(['*']) && Object.keys(readRules.allowed_selectors).length === 2
     && readRules.max_value_wei === CAPS.value.toString() && readRules.max_fee_per_gas_wei === CAPS.fee.toString() && readRules.max_gas === CAPS.gas.toString() && readRules.allow_raw_digest === false,
   'the rules are set through config, and reading the config shows them');
   ok((await readKey(RULED, txSigner)).versions['1'].address === ruled.address, 'the sign-tx token reads its key, and the answer does not hold the rules');
@@ -700,6 +703,7 @@ const randomDigest = () => `0x${crypto.randomBytes(32).toString('hex')}`;
     ['trailing bytes', `${v.serializeTransaction(base)}00`, 'trailing bytes'],
     // The nonce 0 written as the byte 0x00, where the one canonical form is 0x80.
     ['a non-canonical encoding', v.serializeTransaction(base).replace(v.toHex(anvil.id).slice(2) + '80', v.toHex(anvil.id).slice(2) + '00'), 'not canonical'],
+    ['a transaction over 128 KB', v.serializeTransaction({ ...base, data: `0x${'ab'.repeat(128 * 1024)}` }), 'transaction size:'],
     ['a transaction that is already signed', v.serializeTransaction(base, { r: `0x${'11'.repeat(32)}`, s: `0x${'22'.repeat(32)}`, yParity: 1 }), '9 fields'],
   ];
   for (const [what, transaction, reason] of refusals) {
@@ -708,6 +712,15 @@ const randomDigest = () => `0x${crypto.randomBytes(32).toString('hex')}`;
     ok(r.status === 400 && errorsOf(r).includes(reason) && !r.text.includes(transaction.slice(2, 60)), `sign-tx of ${what} is refused (400, '${reason}')`);
   }
   ok(unsignedBytes[0] === 2 && (await signTx(v.serializeTransaction(base))).status === 200, 'the transaction those cases were made from signs');
+
+  // No config request can drop one destination's selector limit by naming only the other.
+  const otherCall = v.serializeTransaction({ ...base, to: contract, value: 0n, data: '0x095ea7b3' });
+  const dropOne = await bao('POST', `${ruledPath}/config`, { token: root, body: { allowed_selectors: { [dead]: ['*'] } } });
+  const dropAll = await bao('POST', `${ruledPath}/config`, { token: root, body: { allowed_selectors: {} } });
+  ok(dropOne.status === 400 && dropAll.status === 400 && errorsOf(dropOne).includes('an entry for every address') && errorsOf(dropAll).includes('an entry for every address')
+    && (await refusedTx(otherCall, 'allowed_selectors:')) && (await refusedTx(v.serializeTransaction({ ...base, to: contract, value: 0n }), 'allowed_selectors:'))
+    && JSON.stringify((await must('GET', `${ruledPath}/config`, { token: root })).data) === JSON.stringify(readRules),
+  'a selector list that leaves a destination out, or an empty one, is refused (400), and the destination stays limited');
 
   // 200 random transactions inside the rules: the signature recovers to the key over viem's hash of the same bytes.
   const pick = (n) => crypto.randomInt(0, n);

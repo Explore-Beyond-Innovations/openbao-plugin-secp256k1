@@ -71,24 +71,29 @@ hash. The caller never sends a hash, so the plugin knows what it signs.
   | --- | --- |
   | `chain_ids` | The chains the key signs for. |
   | `allowed_to` | The destination addresses the key signs for. |
-  | `allowed_selectors` | Optional. For a destination, the 4-byte selectors its call data may start with. A destination with no entry takes any call data. |
+  | `allowed_selectors` | For each destination, the 4-byte selectors its call data may start with, or `["*"]` for any call. Every address in `allowed_to` needs an entry. |
   | `max_value_wei` | The highest value of one transaction. `0` means no value at all. |
   | `max_fee_per_gas_wei` | The highest `maxFeePerGas` of one transaction. |
   | `max_gas` | The highest gas limit of one transaction. |
 
 - **A rule that is not set refuses.** A new key signs nothing through `sign-tx` until all
-  five required rules are set on purpose. Each rule given to `config` replaces that rule
-  whole; a list set to empty is not set again.
+  six rules are set on purpose. Each rule given to `config` replaces that rule whole; a
+  list set to empty is not set again.
+- `allowed_to` and `allowed_selectors` must agree: every destination has an entry, and
+  there is no entry for another address. A request that would break this is refused and
+  changes nothing, so give both in one request when a destination is added or removed.
 - Refused, each with a 400 that names the rule: a chain, destination or selector that is
   not on the list; a value, fee or gas limit over its cap; a contract deploy (no
   destination); a transaction with an access list; a legacy, EIP-2930 or any other type
-  of transaction; an already signed transaction.
+  of transaction; an already signed transaction; a transaction over 128 KB.
 - The decoder accepts one encoding only: trailing bytes, a number with a leading zero, and
   any other non-canonical RLP are refused. What was checked is what gets signed.
-- The caps are per transaction. A limit on how many transactions a token may sign is set
-  with OpenBao's rate-limit quotas on the `sign-tx` path.
+- The caps are per transaction, and the plugin does not count transactions. An OpenBao
+  rate-limit quota on the `sign-tx` path sets a rate per source address, not a total per
+  token; see [SECURITY.md](SECURITY.md).
 - The rules are per key, for all its versions, and are not in `GET secp/keys/<name>`:
-  they are read from `GET secp/keys/<name>/config`, which the signing service does not get.
+  they are read from `GET secp/keys/<name>/config`, which the signing service does not
+  get. A caller can still work them out from the refusals.
 
 ```sh
 bao write secp/keys/evm-submitter/config - <<'JSON'

@@ -92,7 +92,7 @@ func paths(b *backend) []*framework.Path {
 				// The rules are read strictly from the request by the handler.
 				"chain_ids":           {Type: framework.TypeCommaStringSlice, Description: "Chain ids sign-tx may sign for."},
 				"allowed_to":          {Type: framework.TypeCommaStringSlice, Description: "Destination addresses sign-tx may sign for."},
-				"allowed_selectors":   {Type: framework.TypeMap, Description: "Optional. For a destination, the 4-byte selectors its call data may start with: {address: [selector]}."},
+				"allowed_selectors":   {Type: framework.TypeMap, Description: "For each destination, the 4-byte selectors its call data may start with, or [\"*\"] for any call: {address: [selector]}. Every address in allowed_to needs an entry."},
 				"max_value_wei":       {Type: framework.TypeString, Description: "Highest value of one transaction, in wei, as decimal digits."},
 				"max_fee_per_gas_wei": {Type: framework.TypeString, Description: "Highest maxFeePerGas of one transaction, in wei, as decimal digits."},
 				"max_gas":             {Type: framework.TypeString, Description: "Highest gas limit of one transaction."},

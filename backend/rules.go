@@ -31,13 +31,17 @@ var (
 	maxUint256      = new(big.Int).Sub(new(big.Int).Lsh(big.NewInt(1), 256), big.NewInt(1))
 )
 
-// signRules says what sign-tx may sign for a key. Every rule but AllowedSelectors must be
-// set before anything is signed: an unset rule refuses, it does not allow.
+// anyCall is the entry that lets a destination take any call data.
+const anyCall = "*"
+
+// signRules says what sign-tx may sign for a key. Every rule must be set before anything
+// is signed: an unset rule refuses, it does not allow.
 type signRules struct {
 	ChainIDs []uint64 `json:"chain_ids"`
 	// Lower-case, 0x-prefixed.
 	AllowedTo []string `json:"allowed_to"`
-	// Optional. Destination -> the selectors its call data may start with.
+	// Destination -> the selectors its call data may start with, or [anyCall]. Every
+	// destination has an entry.
 	AllowedSelectors map[string][]string `json:"allowed_selectors"`
 	// Decimal strings; empty means not set.
 	MaxValueWei     string `json:"max_value_wei"`
@@ -139,31 +143,41 @@ func parseSelectors(raw interface{}) (map[string][]string, bool) {
 	selectors := map[string][]string{}
 	for address, rawList := range object {
 		list, ok := items(rawList)
-		// An empty list would be ambiguous: leave the address out to allow any call data.
-		// The address itself is checked against allowed_to by the caller.
-		if !ok || len(list) == 0 {
+		// The caller checks the address against allowed_to, and refuses an empty list as no entry.
+		if !ok {
 			return nil, false
 		}
+		key := strings.ToLower(address)
 		for _, item := range list {
 			selector, isString := item.(string)
+			// "*" stands alone: next to a selector it would silently widen the list.
+			if isString && selector == anyCall && len(list) == 1 {
+				selectors[key] = []string{anyCall}
+				continue
+			}
 			if !isString || !selectorPattern.MatchString(selector) {
 				return nil, false
 			}
-			key := strings.ToLower(address)
 			selectors[key] = append(selectors[key], strings.ToLower(selector))
 		}
 	}
 	return selectors, true
 }
 
-// selectorsWithoutDestination returns an address that has selectors but is not a destination.
-func (r *signRules) selectorsWithoutDestination() (string, bool) {
+// selectorsMatchDestinations reports whether every destination has a selector entry and
+// every entry is for a destination.
+func (r *signRules) selectorsMatchDestinations() bool {
 	for address := range r.AllowedSelectors {
 		if !contains(r.AllowedTo, address) {
-			return address, true
+			return false
 		}
 	}
-	return "", false
+	for _, address := range r.AllowedTo {
+		if len(r.AllowedSelectors[address]) == 0 {
+			return false
+		}
+	}
+	return true
 }
 
 func contains(list []string, wanted string) bool {
@@ -208,7 +222,12 @@ func (r *signRules) refusal(tx *unsignedTx) string {
 	if !contains(r.AllowedTo, to) {
 		return "allowed_to: the destination is not on the list"
 	}
-	if selectors, limited := r.AllowedSelectors[to]; limited {
+	// A destination with no entry signs nothing: a missing rule refuses.
+	selectors := r.AllowedSelectors[to]
+	if len(selectors) == 0 {
+		return "allowed_selectors: the destination has no entry"
+	}
+	if !contains(selectors, anyCall) {
 		if len(tx.Data) < 4 || !contains(selectors, "0x"+hex.EncodeToString(tx.Data[:4])) {
 			return "allowed_selectors: the call is not on the destination's list"
 		}
