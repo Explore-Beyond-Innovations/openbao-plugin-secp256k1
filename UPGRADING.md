@@ -31,9 +31,10 @@ the server talks to plugins, so check the plugin against the new version before 
    name there is no such gap, and the way back is to register the old name and hash again.
    Registering before the file is on every node breaks the nodes that lack it.
 
-   Going back to a build from before export existed has one side effect: that build does
-   not know the `exportable` field and drops it on any write to a key (a rotate or a config
-   change). Such a key reads `exportable: false` afterwards, even if it was exported. While
+   Going back to an earlier build has one side effect: that build does not know the
+   fields added since (`exportable`, `allow_raw_digest`, the sign-tx rules) and drops them
+   on any write to a key (a rotate or a config change). A key that lost its rules signs
+   nothing through `sign-tx` until they are set again. Such a key reads `exportable: false` afterwards, even if it was exported. While
    an older build is registered, do not write to an exportable key; if one was written,
    set `exportable` again after returning to this build.
 
@@ -42,7 +43,10 @@ the server talks to plugins, so check the plugin against the new version before 
 
 ## What must hold after an upgrade
 
-- A key made before the upgrade still signs, and its address is unchanged.
+- A key made before the upgrade still signs, and its address is unchanged. One exception,
+  on purpose: a key stored by a build from before `sign-tx` refuses `sign` after this
+  build is installed, until `allow_raw_digest` is set in its config or its rules are set
+  and the caller uses `sign-tx`. Do one of the two in the same maintenance window.
 - A binary whose sha256 differs from the registered one is still refused.
 - A sign-only token is still refused on every path except its own key.
 

@@ -162,6 +162,9 @@ func rotate(t *testing.T, b *backend, s logical.Storage, name string) (int, stri
 	return data["version"].(int), data["address"].(string)
 }
 
+// configAnswer is every field of a config answer.
+var configAnswer = append([]string{"name"}, configFields...)
+
 func config(t *testing.T, b *backend, s logical.Storage, name string, data map[string]interface{}) (*logical.Response, error) {
 	t.Helper()
 	return call(t, b, s, logical.UpdateOperation, "keys/"+name+"/config", data)
@@ -203,6 +206,19 @@ func recoverAddress(t *testing.T, digest, signature []byte) string {
 	return ethereumAddress(pub)
 }
 
+// allowRawDigest turns digest signing on in storage, for the tests that are about signing.
+func allowRawDigest(t *testing.T, s logical.Storage, name string) {
+	t.Helper()
+	record, err := load(context.Background(), s, name)
+	if err != nil || record == nil || record.AllowRawDigest {
+		return
+	}
+	record.AllowRawDigest = true
+	if err := store(context.Background(), s, name, record); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func testDigest() []byte {
 	digest := make([]byte, 32)
 	for i := range digest {
@@ -213,6 +229,7 @@ func testDigest() []byte {
 
 func signRequest(t *testing.T, b *backend, s logical.Storage, name string, data map[string]interface{}) (*logical.Response, error) {
 	t.Helper()
+	allowRawDigest(t, s, name)
 	return call(t, b, s, logical.UpdateOperation, "keys/"+name+"/sign", data)
 }
 
@@ -325,7 +342,7 @@ func TestMinVersionRetiresOlderVersionsForGood(t *testing.T) {
 
 	resp, err = config(t, b, s, "k", map[string]interface{}{"min_version": 2})
 	configured := succeeded(t, "raising min_version", resp, err)
-	exactFields(t, "config", configured, "name", "min_version", "deletion_allowed", "exportable")
+	exactFields(t, "config", configured, configAnswer...)
 	if configured["min_version"] != 2 || configured["deletion_allowed"] != false || configured["name"] != "k" {
 		t.Fatalf("config: %v", configured)
 	}
@@ -473,6 +490,9 @@ func TestUnsupportedRecordsAreRefusedAndLeftUntouched(t *testing.T) {
 			{logical.UpdateOperation, "keys/" + address + "/config", map[string]interface{}{"min_version": 1}},
 			{logical.UpdateOperation, "keys/" + address + "/import", map[string]interface{}{"ciphertext": ciphertext}},
 			{logical.ReadOperation, "export/" + address + "/1", nil},
+			{logical.UpdateOperation, "keys/" + address + "/sign-tx", map[string]interface{}{"transaction": viemTx, "version": 1}},
+			{logical.ReadOperation, "keys/" + address + "/config", nil},
+			{logical.UpdateOperation, "keys/" + address + "/config", testRules()},
 			{logical.UpdateOperation, "keys/" + address, nil},
 			{logical.CreateOperation, "keys/" + address, nil},
 			{logical.DeleteOperation, "keys/" + address, nil},
@@ -641,6 +661,13 @@ func TestNoResponseHoldsAPrivateKey(t *testing.T) {
 		{logical.UpdateOperation, "keys/k/sign", map[string]interface{}{"digest": "0x00", "version": 2}},
 		{logical.ReadOperation, "export/k/1", nil},
 		{logical.ReadOperation, "export/k/9", nil},
+		{logical.UpdateOperation, "keys/k/sign-tx", map[string]interface{}{"transaction": viemTx, "version": 2}},
+		{logical.UpdateOperation, "keys/k/config", testRules()},
+		{logical.ReadOperation, "keys/k/config", nil},
+		{logical.UpdateOperation, "keys/k/sign-tx", map[string]interface{}{"transaction": viemTx, "version": 2}},
+		{logical.UpdateOperation, "keys/k/sign-tx", map[string]interface{}{"transaction": viemTx, "version": 1}},
+		{logical.UpdateOperation, "keys/k/sign-tx", map[string]interface{}{"transaction": viemLegacy, "version": 2}},
+		{logical.UpdateOperation, "keys/k/sign-tx", map[string]interface{}{"transaction": viemTx + "00", "version": 2}},
 		{logical.UpdateOperation, "keys/k/config", map[string]interface{}{"exportable": "maybe"}},
 		{logical.DeleteOperation, "keys/k", nil},
 		{logical.HelpOperation, "keys/k", nil},
@@ -716,6 +743,18 @@ func TestErrorsDoNotEchoValues(t *testing.T) {
 		{"keys/k/sign", map[string]interface{}{"digest": "0x" + strings.Repeat("ab", 32), "version": marker}},
 		{"keys/k/sign", map[string]interface{}{"digest": "0x" + strings.Repeat("ab", 32), "version": 1, marker: marker}},
 		{"keys/k/config", map[string]interface{}{"min_version": marker}},
+		{"keys/k/config", map[string]interface{}{"chain_ids": marker}},
+		{"keys/k/config", map[string]interface{}{"allowed_to": []interface{}{marker}}},
+		{"keys/k/config", map[string]interface{}{"allowed_selectors": map[string]interface{}{marker: []interface{}{marker}}}},
+		{"keys/k/config", map[string]interface{}{"max_value_wei": marker}},
+		{"keys/k/config", map[string]interface{}{"max_fee_per_gas_wei": marker}},
+		{"keys/k/config", map[string]interface{}{"max_gas": marker}},
+		{"keys/k/config", map[string]interface{}{"allow_raw_digest": marker}},
+		{"keys/k/sign-tx", map[string]interface{}{"transaction": "0x" + marker, "version": 1}},
+		{"keys/k/sign-tx", map[string]interface{}{"transaction": marker, "version": 1}},
+		{"keys/k/sign-tx", map[string]interface{}{"transaction": viemTx + marker, "version": 1}},
+		{"keys/k/sign-tx", map[string]interface{}{"transaction": viemTx, "version": marker}},
+		{"keys/k/sign-tx", map[string]interface{}{"transaction": viemTx, "version": 1, marker: marker}},
 		{"keys/k/config", map[string]interface{}{"deletion_allowed": marker}},
 		{"keys/k/config", map[string]interface{}{"deletion_allowed": map[string]interface{}{"x": marker}}},
 		{"keys/k/rotate", map[string]interface{}{"private_key": marker}},

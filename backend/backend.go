@@ -26,9 +26,10 @@ import (
 )
 
 const backendHelp = `
-The secp256k1 secrets engine generates secp256k1 keys inside OpenBao and signs 32-byte
-digests with them. A key has a name and numbered versions; each version has its own
-address, and signing must name the version. A key can be imported once, wrapped to the mount's
+The secp256k1 secrets engine generates secp256k1 keys inside OpenBao and signs EIP-1559
+transactions with them, only those that the rules in the key's config allow. A bare
+32-byte digest is signed only for a key whose allow_raw_digest is on. A key has a name and
+numbered versions; each version has its own address, and signing must name the version. A key can be imported once, wrapped to the mount's
 wrapping key, as version 1 of a new name. A private key is returned only by the export
 path, and only for a key whose exportable flag has been turned on.
 `

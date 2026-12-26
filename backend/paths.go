@@ -28,8 +28,10 @@ import (
 //	GET    keys/<name>          versions with their addresses and public keys
 //	DELETE keys/<name>          delete a key, only once deletion_allowed is set
 //	POST   keys/<name>/rotate   generate the next version (a new address)
-//	POST   keys/<name>/config   {min_version, deletion_allowed, exportable}
-//	POST   keys/<name>/sign     sign a 32-byte digest: {digest: 0x<64 hex>, version: n}
+//	POST   keys/<name>/config   {min_version, deletion_allowed, exportable, allow_raw_digest, and the sign-tx rules}
+//	GET    keys/<name>/config   every setting, the rules included
+//	POST   keys/<name>/sign-tx  sign an unsigned EIP-1559 transaction the rules allow: {transaction: 0x<hex>, version: n}
+//	POST   keys/<name>/sign     sign a 32-byte digest, only with allow_raw_digest: {digest: 0x<64 hex>, version: n}
 //	GET    wrapping_key         the public key an import is wrapped to
 //	POST   keys/<name>/import   import a key as version 1 of a new name: {ciphertext}
 //	GET    export/<name>/<n>    the private key of version n, only when the key is exportable
@@ -86,12 +88,33 @@ func paths(b *backend) []*framework.Path {
 				"min_version":      {Type: framework.TypeInt, Description: "Lowest version that may sign. It can only go up."},
 				"deletion_allowed": {Type: framework.TypeBool, Description: "Whether the key may be deleted."},
 				"exportable":       {Type: framework.TypeBool, Description: "Whether the key may be exported. It can be turned on and never off."},
+				"allow_raw_digest": {Type: framework.TypeBool, Description: "Whether the sign path may sign a bare 32-byte digest. Off by default."},
+				// The rules are read strictly from the request by the handler.
+				"chain_ids":           {Type: framework.TypeCommaStringSlice, Description: "Chain ids sign-tx may sign for."},
+				"allowed_to":          {Type: framework.TypeCommaStringSlice, Description: "Destination addresses sign-tx may sign for."},
+				"allowed_selectors":   {Type: framework.TypeMap, Description: "Optional. For a destination, the 4-byte selectors its call data may start with: {address: [selector]}."},
+				"max_value_wei":       {Type: framework.TypeString, Description: "Highest value of one transaction, in wei, as decimal digits."},
+				"max_fee_per_gas_wei": {Type: framework.TypeString, Description: "Highest maxFeePerGas of one transaction, in wei, as decimal digits."},
+				"max_gas":             {Type: framework.TypeString, Description: "Highest gas limit of one transaction."},
 			}),
 			Callbacks: map[logical.Operation]framework.OperationFunc{
 				logical.UpdateOperation: b.configKey,
+				logical.ReadOperation:   b.readConfig,
 			},
-			HelpSynopsis:    "Configure a key.",
-			HelpDescription: "Raises min_version, which retires older versions, sets deletion_allowed, and turns exportable on (it cannot be turned off). Restoring a raft snapshot taken before the change brings the old settings back.",
+			HelpSynopsis:    "Configure a key, or read its configuration.",
+			HelpDescription: "POST raises min_version, which retires older versions, sets deletion_allowed, turns exportable on (it cannot be turned off), sets allow_raw_digest, and sets the rules on what sign-tx may sign; each rule given replaces that rule whole. GET returns every setting. Restoring a raft snapshot taken before a change brings the old settings back.",
+		},
+		{
+			Pattern: "keys/" + framework.GenericNameRegex("name") + "/sign-tx$",
+			Fields: with(map[string]*framework.FieldSchema{
+				"transaction": {Type: framework.TypeString, Description: "The unsigned EIP-1559 transaction, as 0x-prefixed hex."},
+				"version":     {Type: framework.TypeInt, Description: "The key version to sign with. Required."},
+			}),
+			Callbacks: map[logical.Operation]framework.OperationFunc{
+				logical.UpdateOperation: b.signTx,
+			},
+			HelpSynopsis:    "Sign an unsigned EIP-1559 transaction that the key's rules allow.",
+			HelpDescription: "Decodes the transaction strictly, checks it against the rules in the key's config, and returns r, s and y_parity over its hash, with the version and its address. Refused with the name of the rule that failed. A key with a rule not set signs nothing.",
 		},
 		{
 			Pattern: "keys/" + framework.GenericNameRegex("name") + "/sign$",
@@ -103,7 +126,7 @@ func paths(b *backend) []*framework.Path {
 				logical.UpdateOperation: b.signDigest,
 			},
 			HelpSynopsis:    "Sign a 32-byte digest with one version of a key.",
-			HelpDescription: "Returns the 65-byte signature r || s || v as 0x-prefixed hex, with v the recovery id (0 or 1) and s in the lower half of the curve order, plus the version and its address.",
+			HelpDescription: "Refused unless allow_raw_digest is set in the key's config: no rule can check a bare digest. Returns the 65-byte signature r || s || v as 0x-prefixed hex, with v the recovery id (0 or 1) and s in the lower half of the curve order, plus the version and its address.",
 		},
 		{
 			Pattern: "wrapping_key$",

@@ -93,6 +93,9 @@ const randomDigest = () => `0x${crypto.randomBytes(32).toString('hex')}`;
   const errorsOf = (r) => ((r.json && r.json.errors) || []).join(' | ');
   const addressOf = (publicKey) => `0x${v.keccak256(`0x${publicKey}`).slice(-40)}`;
   const VERSION_FIELDS = ['address', 'public_key', 'created_at', 'imported'];
+  const CONFIG_FIELDS = ['name', 'min_version', 'deletion_allowed', 'exportable', 'allow_raw_digest', 'chain_ids', 'allowed_to', 'allowed_selectors', 'max_value_wei', 'max_fee_per_gas_wei', 'max_gas'];
+  // The older checks sign digests, which a key refuses until its config allows it.
+  const allowRawDigest = (name) => must('POST', `${MOUNT}/keys/${name}/config`, { token: root, body: { allow_raw_digest: true } });
   const READ_FIELDS = ['name', 'latest_version', 'min_version', 'deletion_allowed', 'imported', 'exportable', 'versions'];
   // Reads a key and checks the shape of the whole answer, each version entry included.
   async function readKey(name = NAME, token = root) {
@@ -135,6 +138,9 @@ const randomDigest = () => `0x${crypto.randomBytes(32).toString('hex')}`;
   const statusOf = async (method, path, opts) => (await bao(method, path, opts)).status;
 
   const digest = randomDigest();
+  const offByDefault = await bao('POST', `${MOUNT}/keys/${NAME}/sign`, { token: signer, body: { digest, version: 1 } });
+  ok(offByDefault.status === 400 && errorsOf(offByDefault).includes('allow_raw_digest is off'), 'a new key refuses to sign a bare digest (400)');
+  await allowRawDigest(NAME);
   const first = await signDigest(digest);
   ok(first.address === addr1 && (await recovers(digest, first)) === addr1, 'the sign-only token signs with version 1, and signing returns the signature, version and address and nothing else');
   ok((await readKey(NAME, signer)).versions['1'].address === addr1, 'the sign-only token reads its key');
@@ -184,7 +190,7 @@ const randomDigest = () => `0x${crypto.randomBytes(32).toString('hex')}`;
     ['rotating an unknown key', 'POST', `${MOUNT}/keys/missing/rotate`, undefined, 'key does not exist'],
     ['config with an unknown field', 'POST', configPath, { min_version: 1, chainId: true }, 'unexpected field "chainId"'],
     ['an exportable of 1', 'POST', configPath, { exportable: 1 }, 'exportable must be true or false'],
-    ['config with no field', 'POST', configPath, {}, 'give min_version, deletion_allowed or exportable'],
+    ['config with no field', 'POST', configPath, {}, 'give at least one of'],
     ['a min_version above the latest version', 'POST', configPath, { min_version: 2 }, 'cannot be above the latest version'],
     ['a min_version of 0', 'POST', configPath, { min_version: 0 }, 'min_version can only go up'],
     ['a min_version of true', 'POST', configPath, { min_version: true }, 'min_version must be a whole number'],
@@ -349,7 +355,7 @@ const randomDigest = () => `0x${crypto.randomBytes(32).toString('hex')}`;
   const retiredAfterSnapshot = await bao('POST', signPath, { token: signer, body: { digest, version: 1 } });
   ok(retiredAfterSnapshot.status === 400 && errorsOf(retiredAfterSnapshot).includes('version 1 is retired'), 'version 1, retired after the snapshot, is refused (400)');
   const allowed = (await must('POST', configPath, { token: root, body: { deletion_allowed: true } })).data;
-  ok(onlyFields(allowed, 'name', 'min_version', 'deletion_allowed', 'exportable') && allowed.name === NAME && allowed.min_version === 2 && allowed.deletion_allowed === true, 'config returns the name, min_version and deletion_allowed, and nothing else');
+  ok(onlyFields(allowed, ...CONFIG_FIELDS) && allowed.name === NAME && allowed.min_version === 2 && allowed.deletion_allowed === true, 'config returns the name, min_version and deletion_allowed, and nothing else');
   ok((await statusOf('DELETE', `${MOUNT}/keys/${NAME}`, { token: root })) === 204, 'with deletion_allowed set, the key is deleted');
   const gone = await bao('POST', signPath, { token: signer, body: { digest, version: 1 } });
   ok((await statusOf('GET', `${MOUNT}/keys/${NAME}`, { token: root })) === 404 && gone.status === 400 && errorsOf(gone).includes('key does not exist'), 'the deleted key cannot be read or signed with');
@@ -368,7 +374,7 @@ const randomDigest = () => `0x${crypto.randomBytes(32).toString('hex')}`;
   // --- min_version: retiring a version is for good -----------------------------------
   const retire = (min_version) => bao('POST', configPath, { token: root, body: { min_version } });
   const raised = await retire(2);
-  ok(raised.status === 200 && onlyFields(raised.json.data, 'name', 'min_version', 'deletion_allowed', 'exportable') && raised.json.data.min_version === 2, 'min_version is raised to 2');
+  ok(raised.status === 200 && onlyFields(raised.json.data, ...CONFIG_FIELDS) && raised.json.data.min_version === 2, 'min_version is raised to 2');
   const retired = await bao('POST', signPath, { token: signer, body: { digest, version: 1 } });
   ok(retired.status === 400 && errorsOf(retired).includes('version 1 is retired'), 'a version below min_version is refused (400)');
   const live2 = await signDigest(digest, 2);
@@ -453,6 +459,7 @@ const randomDigest = () => `0x${crypto.randomBytes(32).toString('hex')}`;
   const generatedRead = await readKey(NAME);
   ok(generatedRead.imported === false && Object.values(generatedRead.versions).every((version) => version.imported === false), 'a generated key shows imported: false');
   const expected = await signWithKey({ hash: digest, privateKey: hexKey });
+  await allowRawDigest(IMPORTED);
   const importedSig = await signDigest(digest, 1, { token: root, name: IMPORTED });
   ok(importedSig.address === KNOWN_ADDRESS && importedSig.r === expected.r && importedSig.s === expected.s, 'the imported key signs exactly as the same key does in viem');
 
@@ -536,13 +543,14 @@ const randomDigest = () => `0x${crypto.randomBytes(32).toString('hex')}`;
   ok((await statusOf('POST', exportedConfig, { token: exporter, body: { exportable: true } })) === 403 && (await notExportable(EXPORTED, root)), 'the export-only token cannot turn exportable on (403)');
 
   const flagged = (await must('POST', exportedConfig, { token: root, body: { exportable: true } })).data;
-  ok(onlyFields(flagged, 'name', 'min_version', 'deletion_allowed', 'exportable') && flagged.exportable === true && (await readKey(EXPORTED)).exportable === true, 'exportable is turned on through config, and read shows it');
+  ok(onlyFields(flagged, ...CONFIG_FIELDS) && flagged.exportable === true && (await readKey(EXPORTED)).exportable === true, 'exportable is turned on through config, and read shows it');
   const exportedOne = await bao('GET', exportPath(EXPORTED, 1), { token: exporter });
   const exportedKey = exportedOne.status === 200 ? exportedOne.json.data.private_key : '';
   const localAccount = privateKeyToAccount(exportedKey);
   ok(onlyFields(exportedOne.json.data, 'name', 'version', 'address', 'private_key') && /^0x[0-9a-f]{64}$/.test(exportedKey) && exportedOne.json.data.address === made.address
     && exportedOne.json.data.version === 1 && v.getAddress(localAccount.address) === v.getAddress(made.address),
   'the export-only token exports version 1: exactly {name, version, address, private_key}, and the key gives the version\'s address');
+  await allowRawDigest(EXPORTED);
   const pluginSig = await signDigest(digest, 1, { token: root, name: EXPORTED });
   const localSig = await signWithKey({ hash: digest, privateKey: exportedKey });
   ok(pluginSig.r === localSig.r && pluginSig.s === localSig.s, 'the exported key signs exactly as the plugin does with that version');
@@ -620,6 +628,122 @@ const randomDigest = () => `0x${crypto.randomBytes(32).toString('hex')}`;
   const exportEntries = answered(exportPath(EXPORTED, 1), 'exporter');
   ok(exportEntries.length === 2 && answered(exportPath(EXPORTED, 2), 'exporter').length === 1 && exportEntries.every((entry) => String(entry.response.data.private_key).startsWith('hmac-sha256:')),
     'the audit log has one entry for each export, with the caller\'s policy, and the key only as an HMAC');
+
+  // --- sign-tx: a key signs only what its rules allow ----------------------------------
+  const RULED = 'evm-ruled';
+  const ruledPath = `${MOUNT}/keys/${RULED}`;
+  const ruled = (await must('POST', ruledPath, { token: root })).data;
+  await must('PUT', 'sys/policies/acl/tx-signer', { token: root, body: { policy: `path "${ruledPath}/sign-tx" { capabilities = ["update"] }\npath "${ruledPath}" { capabilities = ["read"] }\n` } });
+  const txSigner = await tokenFor('tx-signer');
+  const contract = v.getAddress(deployed.contractAddress);
+  const SELECTOR = '0xa9059cbb';
+  const CAPS = { value: v.parseEther('1'), fee: v.parseGwei('100'), gas: 500000n };
+  const signTx = (transaction, { token = txSigner, version = 1, name = RULED } = {}) => bao('POST', `${MOUNT}/keys/${name}/sign-tx`, { token, body: { transaction, version } });
+  const fees = await pub.estimateFeesPerGas();
+  const base = { type: 'eip1559', chainId: anvil.id, nonce: 0, maxPriorityFeePerGas: fees.maxPriorityFeePerGas, maxFeePerGas: fees.maxFeePerGas, gas: 100000n, to: dead, value: v.parseEther('0.1') };
+  const refusedTx = async (transaction, reason, opts) => { const r = await signTx(transaction, opts); return r.status === 400 && errorsOf(r).includes(reason); };
+
+  ok(await refusedTx(v.serializeTransaction(base), 'chain_ids is not set'), 'a key with no rules refuses every sign-tx (400)');
+  const rules = { chain_ids: [anvil.id], allowed_to: [dead, contract], allowed_selectors: { [contract]: [SELECTOR] }, max_value_wei: CAPS.value.toString(), max_fee_per_gas_wei: CAPS.fee.toString(), max_gas: Number(CAPS.gas) };
+  ok((await statusOf('POST', `${ruledPath}/config`, { token: txSigner, body: rules })) === 403 && (await statusOf('POST', `${ruledPath}/config`, { token: txSigner, body: { allow_raw_digest: true } })) === 403
+    && (await statusOf('GET', `${ruledPath}/config`, { token: txSigner })) === 403 && (await refusedTx(v.serializeTransaction(base), 'chain_ids is not set')),
+  'the sign-tx token cannot set or read the rules (403), and they stay not set');
+  const setRules = (await must('POST', `${ruledPath}/config`, { token: root, body: rules })).data;
+  const readRules = (await must('GET', `${ruledPath}/config`, { token: root })).data;
+  ok(onlyFields(setRules, ...CONFIG_FIELDS) && JSON.stringify(setRules) === JSON.stringify(readRules) && JSON.stringify(readRules.chain_ids) === JSON.stringify([String(anvil.id)])
+    && JSON.stringify(readRules.allowed_to) === JSON.stringify([dead.toLowerCase(), contract.toLowerCase()]) && JSON.stringify(readRules.allowed_selectors) === JSON.stringify({ [contract.toLowerCase()]: [SELECTOR] })
+    && readRules.max_value_wei === CAPS.value.toString() && readRules.max_fee_per_gas_wei === CAPS.fee.toString() && readRules.max_gas === CAPS.gas.toString() && readRules.allow_raw_digest === false,
+  'the rules are set through config, and reading the config shows them');
+  ok((await readKey(RULED, txSigner)).versions['1'].address === ruled.address, 'the sign-tx token reads its key, and the answer does not hold the rules');
+  ok((await statusOf('POST', `${ruledPath}/sign`, { token: txSigner, body: { digest, version: 1 } })) === 403, 'the sign-tx token cannot use the digest path (403)');
+  const rawRefused = await bao('POST', `${ruledPath}/sign`, { token: root, body: { digest, version: 1 } });
+  ok(rawRefused.status === 400 && errorsOf(rawRefused).includes('allow_raw_digest is off'), 'with allow_raw_digest off the digest path is refused for the key, also for the root token (400)');
+  ok((await statusOf('POST', `${MOUNT}/keys/${NAME}/sign-tx`, { token: txSigner, body: { transaction: v.serializeTransaction(base), version: 2 } })) === 403, 'the sign-tx token cannot sign with another key (403)');
+
+  // A viem account that hands the unsigned transaction to sign-tx and checks who signed.
+  const ruledAccount = toAccount({
+    address: v.getAddress(ruled.address),
+    async signMessage() { throw new Error('not supported'); },
+    async signTypedData() { throw new Error('not supported'); },
+    async signTransaction(tx, { serializer = v.serializeTransaction } = {}) {
+      const unsigned = serializer(tx);
+      const r = await signTx(unsigned);
+      if (r.status !== 200) throw new Error(`sign-tx: ${r.status} ${r.text}`);
+      if (!onlyFields(r.json.data, 'r', 's', 'y_parity', 'version', 'address')) throw new Error(`FAILED: sign-tx returned unexpected fields: ${Object.keys(r.json.data)}`);
+      const signature = { r: r.json.data.r, s: r.json.data.s, yParity: r.json.data.y_parity };
+      if ((await recovers(v.keccak256(unsigned), signature)) !== ruled.address) throw new Error('FAILED: the sign-tx signature does not recover to the key');
+      return serializer(tx, signature);
+    },
+  });
+  const ruledWallet = v.createWalletClient({ account: ruledAccount, chain: anvil, transport });
+  await test.setBalance({ address: ruledAccount.address, value: v.parseEther('5') });
+  const deadBefore = await pub.getBalance({ address: dead });
+  const allowedHash = await ruledWallet.sendTransaction({ to: dead, value: v.parseEther('0.1'), type: 'eip1559' });
+  const allowedSent = await pub.getTransaction({ hash: allowedHash });
+  ok((await pub.waitForTransactionReceipt({ hash: allowedHash })).status === 'success' && v.getAddress(allowedSent.from) === ruledAccount.address && (await pub.getBalance({ address: dead })) - deadBefore === v.parseEther('0.1'),
+    'Anvil accepts an allowed transfer signed through sign-tx, from the key\'s address');
+  const callHash = await ruledWallet.sendTransaction({ to: contract, data: `${SELECTOR}${'00'.repeat(64)}`, type: 'eip1559' });
+  ok((await pub.waitForTransactionReceipt({ hash: callHash })).status === 'success', 'Anvil accepts an allowed contract call signed through sign-tx');
+
+  const unsignedBytes = v.hexToBytes(v.serializeTransaction(base));
+  const refusals = [
+    ['the wrong chain', v.serializeTransaction({ ...base, chainId: 1 }), 'chain_ids:'],
+    ['a destination not on the list', v.serializeTransaction({ ...base, to: addr1 }), 'allowed_to:'],
+    ['a selector not on the list', v.serializeTransaction({ ...base, to: contract, value: 0n, data: '0x095ea7b3' }), 'allowed_selectors:'],
+    ['a value over the cap', v.serializeTransaction({ ...base, value: CAPS.value + 1n }), 'max_value_wei:'],
+    ['a fee over the cap', v.serializeTransaction({ ...base, maxFeePerGas: CAPS.fee + 1n }), 'max_fee_per_gas_wei:'],
+    ['a gas limit over the cap', v.serializeTransaction({ ...base, gas: CAPS.gas + 1n }), 'max_gas:'],
+    ['a contract deploy', v.serializeTransaction({ ...base, to: undefined, data: '0x600a600c600039600a6000f3602a60005260206000f3' }), 'contract deploy:'],
+    ['a legacy transaction', v.serializeTransaction({ type: 'legacy', chainId: anvil.id, nonce: 0, gasPrice: fees.maxFeePerGas, gas: 100000n, to: dead, value: 1n }), 'a legacy transaction is refused'],
+    ['an EIP-2930 transaction', v.serializeTransaction({ type: 'eip2930', chainId: anvil.id, nonce: 0, gasPrice: fees.maxFeePerGas, gas: 100000n, to: dead, value: 1n }), 'an EIP-2930 transaction is refused'],
+    ['a transaction with an access list', v.serializeTransaction({ ...base, accessList: [{ address: dead, storageKeys: [] }] }), 'access list:'],
+    ['trailing bytes', `${v.serializeTransaction(base)}00`, 'trailing bytes'],
+    // The nonce 0 written as the byte 0x00, where the one canonical form is 0x80.
+    ['a non-canonical encoding', v.serializeTransaction(base).replace(v.toHex(anvil.id).slice(2) + '80', v.toHex(anvil.id).slice(2) + '00'), 'not canonical'],
+    ['a transaction that is already signed', v.serializeTransaction(base, { r: `0x${'11'.repeat(32)}`, s: `0x${'22'.repeat(32)}`, yParity: 1 }), '9 fields'],
+  ];
+  for (const [what, transaction, reason] of refusals) {
+    const r = await signTx(transaction);
+    if (transaction === v.serializeTransaction(base)) throw new Error(`FAILED: the case for ${what} did not change the transaction`);
+    ok(r.status === 400 && errorsOf(r).includes(reason) && !r.text.includes(transaction.slice(2, 60)), `sign-tx of ${what} is refused (400, '${reason}')`);
+  }
+  ok(unsignedBytes[0] === 2 && (await signTx(v.serializeTransaction(base))).status === 200, 'the transaction those cases were made from signs');
+
+  // 200 random transactions inside the rules: the signature recovers to the key over viem's hash of the same bytes.
+  const pick = (n) => crypto.randomInt(0, n);
+  const below = (cap) => (BigInt(`0x${crypto.randomBytes(16).toString('hex')}`) % (cap + 1n));
+  let agreed = 0;
+  for (let i = 0; i < 200; i++) {
+    const toContract = pick(2) === 1;
+    const maxFeePerGas = below(CAPS.fee);
+    const tx = {
+      type: 'eip1559', chainId: anvil.id, nonce: pick(2) ? pick(1000000) : 0, maxFeePerGas, maxPriorityFeePerGas: below(maxFeePerGas), gas: below(CAPS.gas),
+      to: toContract ? contract : dead, value: pick(4) ? below(CAPS.value) : 0n,
+      data: toContract ? `${SELECTOR}${crypto.randomBytes(pick(400)).toString('hex')}` : `0x${crypto.randomBytes(pick(3) ? pick(400) : 0).toString('hex')}`,
+    };
+    const unsigned = v.serializeTransaction(tx);
+    const r = await signTx(unsigned);
+    if (r.status !== 200) throw new Error(`FAILED: random transaction ${i} was refused: ${r.text} ${unsigned}`);
+    const signature = { r: r.json.data.r, s: r.json.data.s, yParity: r.json.data.y_parity };
+    const parsed = v.parseTransaction(v.serializeTransaction(tx, signature));
+    if ((await recovers(v.keccak256(unsigned), signature)) === ruled.address && BigInt(signature.s) <= CURVE_ORDER / 2n && parsed.to.toLowerCase() === tx.to.toLowerCase() && (parsed.value ?? 0n) === tx.value) agreed++;
+    else throw new Error(`FAILED: random transaction ${i} does not agree: ${unsigned}`);
+  }
+  ok(agreed === 200, '200 random allowed transactions built with viem: each signature recovers to the key over viem\'s hash of the same bytes');
+
+  // After a rotation the rules still hold, and each version signs for its own address.
+  const ruledTwo = (await must('POST', `${ruledPath}/rotate`, { token: root })).data;
+  const byTwo = await signTx(v.serializeTransaction(base), { version: 2 });
+  ok(byTwo.status === 200 && byTwo.json.data.address === ruledTwo.address && (await recovers(v.keccak256(v.serializeTransaction(base)), { r: byTwo.json.data.r, s: byTwo.json.data.s, yParity: byTwo.json.data.y_parity })) === ruledTwo.address
+    && (await refusedTx(v.serializeTransaction({ ...base, chainId: 1 }), 'chain_ids:', { version: 2 })), 'after a rotation version 2 signs for its own address, under the same rules');
+
+  // A refusal is in the audit log as an entry with an error; the reason itself is there only as an HMAC.
+  const auditTx = execFileSync('docker', ['exec', CONTAINER, 'cat', '/openbao/logs/audit.log'], big).toString('utf8').split('\n').filter(Boolean).map((line) => JSON.parse(line))
+    .filter((entry) => entry.type === 'response' && entry.request && entry.request.path === `${ruledPath}/sign-tx`);
+  const auditRefused = auditTx.filter((entry) => entry.error && (entry.auth.policies || []).includes('tx-signer'));
+  ok(auditRefused.length >= refusals.length && auditRefused.every((entry) => String(entry.response.data.error).startsWith('hmac-sha256:') && String(entry.request.data.transaction).startsWith('hmac-sha256:'))
+    && auditTx.filter((entry) => !entry.error).length >= 200,
+  'the audit log has each sign-tx by key path, and each refusal as an entry with an error and the caller\'s policy');
 
   // "make up": leave what a person needs to try the running stack by hand.
   if (process.env.KEEP_STACK) {

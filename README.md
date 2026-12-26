@@ -1,8 +1,8 @@
 # openbao-plugin-secp256k1
 
 An OpenBao secrets engine that generates secp256k1 (Ethereum) keys **inside OpenBao** and
-signs 32-byte digests with them. A key has a name and numbered versions; each version has
-its own address. An existing key can be imported once, wrapped, as version 1 of a new
+signs Ethereum transactions with them, only those that the key's rules allow. A key has a
+name and numbered versions; each version has its own address. An existing key can be imported once, wrapped, as version 1 of a new
 name. A private key is returned only by the export path, and only for a key whose
 `exportable` flag has been turned on; it is off by default.
 
@@ -27,8 +27,10 @@ Mounted at `secp/` in the examples.
 | `GET` | `secp/keys/<name>` | | `{name, latest_version, min_version, deletion_allowed, imported, exportable, versions}` |
 | `DELETE` | `secp/keys/<name>` | | refused unless `deletion_allowed` is true |
 | `POST` | `secp/keys/<name>/rotate` | none (any field is refused) | `{name, version, address}` |
-| `POST` | `secp/keys/<name>/config` | `{min_version, deletion_allowed, exportable}` (at least one) | `{name, min_version, deletion_allowed, exportable}` |
-| `POST` | `secp/keys/<name>/sign` | `{digest: "0x<64 hex>", version: n}` | `{signature: "0x<r‖s‖v>", version, address}` |
+| `POST` | `secp/keys/<name>/config` | at least one of `{min_version, deletion_allowed, exportable, allow_raw_digest, chain_ids, allowed_to, allowed_selectors, max_value_wei, max_fee_per_gas_wei, max_gas}` | every setting, with `name` |
+| `GET` | `secp/keys/<name>/config` | | every setting, with `name` |
+| `POST` | `secp/keys/<name>/sign-tx` | `{transaction: "0x<unsigned EIP-1559 transaction>", version: n}` | `{r, s, y_parity, version, address}` |
+| `POST` | `secp/keys/<name>/sign` | `{digest: "0x<64 hex>", version: n}`; refused unless `allow_raw_digest` is on | `{signature: "0x<r‖s‖v>", version, address}` |
 | `GET` | `secp/wrapping_key` | | `{public_key: "<PEM>"}` |
 | `POST` | `secp/keys/<name>/import` | `{ciphertext: "<base64>"}` | `{name, version: 1, address}` |
 | `GET` | `secp/export/<name>/<version>` | | `{name, version, address, private_key: "0x<64 hex>"}` |
@@ -43,7 +45,7 @@ Mounted at `secp/` in the examples.
   `{address, public_key, created_at, imported}`. The public key is uncompressed X‖Y in hex.
 - `imported` is true for a key that was brought in and false for one made here. The key's
   own `imported` stays true for good, also after version 1 is retired.
-- **`version` is required when signing.** A request with no version is refused with a 400.
+- **`version` is required when signing**, on `sign-tx` and on `sign`. A request with no version is refused with a 400.
   There is no "latest" default: after a rotation, a default would sign with a key the
   caller does not expect. The response repeats the version and gives its address.
 - `min_version` retires every lower version: it can no longer sign and is no longer shown.
@@ -54,8 +56,60 @@ Mounted at `secp/` in the examples.
 - In the signature, v is the recovery id (0 or 1) and s is in the lower half of the curve
   order. Addresses are lower-case and 0x-prefixed.
 
-The caller computes the digest, e.g. the EIP-1559 transaction's signing hash, and adds 27
-to `v` where a format needs it.
+## Signing a transaction
+
+`sign-tx` takes the unsigned transaction, checks it against the key's rules, and signs its
+hash. The caller never sends a hash, so the plugin knows what it signs.
+
+- `transaction` is the unsigned EIP-1559 (type 2) transaction as `0x` hex, exactly as
+  viem's `serializeTransaction` gives it. The answer has `r` and `s` as `0x` hex of 32
+  bytes and `y_parity` as 0 or 1: pass them back to `serializeTransaction` to get the
+  signed transaction. `s` is in the lower half of the curve order.
+- The rules live in the key's config:
+
+  | Rule | Meaning |
+  | --- | --- |
+  | `chain_ids` | The chains the key signs for. |
+  | `allowed_to` | The destination addresses the key signs for. |
+  | `allowed_selectors` | Optional. For a destination, the 4-byte selectors its call data may start with. A destination with no entry takes any call data. |
+  | `max_value_wei` | The highest value of one transaction. `0` means no value at all. |
+  | `max_fee_per_gas_wei` | The highest `maxFeePerGas` of one transaction. |
+  | `max_gas` | The highest gas limit of one transaction. |
+
+- **A rule that is not set refuses.** A new key signs nothing through `sign-tx` until all
+  five required rules are set on purpose. Each rule given to `config` replaces that rule
+  whole; a list set to empty is not set again.
+- Refused, each with a 400 that names the rule: a chain, destination or selector that is
+  not on the list; a value, fee or gas limit over its cap; a contract deploy (no
+  destination); a transaction with an access list; a legacy, EIP-2930 or any other type
+  of transaction; an already signed transaction.
+- The decoder accepts one encoding only: trailing bytes, a number with a leading zero, and
+  any other non-canonical RLP are refused. What was checked is what gets signed.
+- The caps are per transaction. A limit on how many transactions a token may sign is set
+  with OpenBao's rate-limit quotas on the `sign-tx` path.
+- The rules are per key, for all its versions, and are not in `GET secp/keys/<name>`:
+  they are read from `GET secp/keys/<name>/config`, which the signing service does not get.
+
+```sh
+bao write secp/keys/evm-submitter/config - <<'JSON'
+{
+  "chain_ids": [1],
+  "allowed_to": ["0x1111111111111111111111111111111111111111"],
+  "allowed_selectors": {"0x1111111111111111111111111111111111111111": ["0xa9059cbb"]},
+  "max_value_wei": "0",
+  "max_fee_per_gas_wei": "200000000000",
+  "max_gas": 3000000
+}
+JSON
+bao read secp/keys/evm-submitter/config
+```
+
+## Signing a bare digest
+
+`sign` signs any 32-byte digest, so no rule can check it. It is **off for every key**
+until `allow_raw_digest` is set in the key's config, and a key that holds funds should
+leave it off. Where it is on, the caller computes the digest and adds 27 to `v` where a
+format needs it.
 
 ## Build
 
@@ -159,11 +213,12 @@ the exported key in clear.
 A signing service gets one key and nothing else:
 
 ```hcl
-path "secp/keys/evm-submitter/sign" { capabilities = ["update"] }
-path "secp/keys/evm-submitter"      { capabilities = ["read"] }
+path "secp/keys/evm-submitter/sign-tx" { capabilities = ["update"] }
+path "secp/keys/evm-submitter"         { capabilities = ["read"] }
 ```
 
-With this policy it cannot create, import, export, rotate, configure, delete or list keys. See
+With this policy it cannot create, import, export, rotate, configure, delete or list keys,
+read or change the rules, or sign a bare digest. See
 [SECURITY.md](SECURITY.md) for the administrator policy.
 
 ## License

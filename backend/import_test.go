@@ -423,6 +423,7 @@ func mustPKIX(t *testing.T, key *rsa.PublicKey) []byte {
 func TestWrappingKeyGenerationHoldsNothingUp(t *testing.T) {
 	b, s := setup(t)
 	create(t, b, s, "signer")
+	allowRawDigest(t, s, "signer")
 	started, release := make(chan struct{}), make(chan struct{})
 	b.newWrappingKey = func() (*rsa.PrivateKey, error) {
 		close(started)
