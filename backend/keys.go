@@ -3,7 +3,8 @@
 // imported or exported), digests must be exactly 32 bytes, nothing about keys is logged,
 // and signing uses github.com/decred/dcrd/dcrec/secp256k1. See CHANGELOG.md.
 // Modifications copyright © 2026 Explore-Beyond-Innovations: keys have a name and numbered
-// versions, and signing must name a version; a key can be imported wrapped (import.go).
+// versions, and signing must name a version; a key can be imported wrapped (import.go);
+// a key has rules on what it signs, and raw digests are signed only when allowed.
 // See CHANGELOG.md.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -28,6 +29,7 @@ import (
 	"fmt"
 	"regexp"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/decred/dcrd/dcrec/secp256k1/v4"
@@ -40,12 +42,15 @@ import (
 const (
 	keysPrefix    = "keys/"
 	maxNameLength = 64
+	// 128 KB, the size above which nodes refuse a transaction.
+	maxTxBytes = 128 * 1024
 )
 
 var (
 	namePattern   = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]*[a-z0-9])?$`)
 	numberPattern = regexp.MustCompile(`^[0-9]{1,9}$`)
 	digestPattern = regexp.MustCompile(`^0x[0-9a-fA-F]{64}$`)
+	txPattern     = regexp.MustCompile(`^0x([0-9a-fA-F]{2})+$`)
 )
 
 // keyVersion is one key. Each version has its own address.
@@ -68,8 +73,12 @@ type keyRecord struct {
 	// True when version 1 was imported. It stays true after version 1 is retired.
 	Imported bool `json:"imported"`
 	// Whether the export path may return this key's private keys. Once true it stays true.
-	Exportable bool                `json:"exportable"`
-	Versions   map[int]*keyVersion `json:"versions"`
+	Exportable bool `json:"exportable"`
+	// Whether the sign path may sign a bare digest, which no rule can check. Off by default.
+	AllowRawDigest bool `json:"allow_raw_digest"`
+	// What sign-tx may sign.
+	Rules    signRules           `json:"rules"`
+	Versions map[int]*keyVersion `json:"versions"`
 }
 
 // ethereumAddress is the last 20 bytes of keccak256(X || Y), lower-case and 0x-prefixed.
@@ -356,18 +365,67 @@ func (b *backend) readKey(ctx context.Context, req *logical.Request, data *frame
 	}}, nil
 }
 
-// configKey raises min_version (never lowers it), sets deletion_allowed, and turns
-// exportable on (never off).
+var configFields = []string{
+	"min_version", "deletion_allowed", "exportable", "allow_raw_digest",
+	"chain_ids", "allowed_to", "allowed_selectors", "max_value_wei", "max_fee_per_gas_wei", "max_gas",
+}
+
+// configOf is the answer of both config calls: every setting, the rules included.
+func configOf(name string, record *keyRecord) *logical.Response {
+	selectors := map[string]interface{}{}
+	for address, list := range record.Rules.AllowedSelectors {
+		selectors[address] = list
+	}
+	chainIDs := []string{}
+	for _, id := range record.Rules.ChainIDs {
+		chainIDs = append(chainIDs, strconv.FormatUint(id, 10))
+	}
+	return &logical.Response{Data: map[string]interface{}{
+		"name":                name,
+		"min_version":         record.MinVersion,
+		"deletion_allowed":    record.DeletionAllowed,
+		"exportable":          record.Exportable,
+		"allow_raw_digest":    record.AllowRawDigest,
+		"chain_ids":           chainIDs,
+		"allowed_to":          append([]string{}, record.Rules.AllowedTo...),
+		"allowed_selectors":   selectors,
+		"max_value_wei":       record.Rules.MaxValueWei,
+		"max_fee_per_gas_wei": record.Rules.MaxFeePerGasWei,
+		"max_gas":             strconv.FormatUint(record.Rules.MaxGas, 10),
+	}}
+}
+
+// readConfig returns a key's settings and rules. It is its own path so that a token that
+// may only sign and read addresses does not see the rules.
+func (b *backend) readConfig(ctx context.Context, req *logical.Request, data *framework.FieldData) (*logical.Response, error) {
+	name := data.Get("name").(string)
+	if err := checkName(name); err != nil {
+		return badRequest("%s", err.Error())
+	}
+	b.lock.RLock()
+	defer b.lock.RUnlock()
+	record, err := load(ctx, req.Storage, name)
+	if err != nil {
+		return nil, err
+	}
+	if record == nil {
+		return nil, nil
+	}
+	return configOf(name, record), nil
+}
+
+// configKey raises min_version (never lowers it), sets deletion_allowed, turns exportable
+// on (never off), and sets allow_raw_digest and the sign-tx rules.
 func (b *backend) configKey(ctx context.Context, req *logical.Request, data *framework.FieldData) (*logical.Response, error) {
 	name := data.Get("name").(string)
 	if err := checkName(name); err != nil {
 		return badRequest("%s", err.Error())
 	}
-	if field, found := unknownField(req, "min_version", "deletion_allowed", "exportable"); found {
+	if field, found := unknownField(req, configFields...); found {
 		return badRequest("unexpected field %q", field)
 	}
 	if len(req.Data) == 0 {
-		return badRequest("give min_version, deletion_allowed or exportable")
+		return badRequest("give at least one of: %s", strings.Join(configFields, ", "))
 	}
 
 	b.lock.Lock()
@@ -411,15 +469,64 @@ func (b *backend) configKey(ctx context.Context, req *logical.Request, data *fra
 		}
 		record.Exportable = exportable
 	}
+	if raw, given := req.Data["allow_raw_digest"]; given {
+		allowed, valid := trueOrFalse(raw)
+		if !valid {
+			return badRequest("allow_raw_digest must be true or false")
+		}
+		record.AllowRawDigest = allowed
+	}
+	// Each rule given replaces that rule whole.
+	rules := &record.Rules
+	if raw, given := req.Data["chain_ids"]; given {
+		ids, valid := parseChainIDs(raw)
+		if !valid {
+			return badRequest("chain_ids must be a list of whole numbers, 1 or more")
+		}
+		// The destinations and caps hold for one chain: the same address can be another contract elsewhere.
+		if len(ids) > 1 {
+			return badRequest("chain_ids takes one chain id: a key signs for one chain")
+		}
+		rules.ChainIDs = ids
+	}
+	if raw, given := req.Data["allowed_to"]; given {
+		addresses, valid := parseAddresses(raw)
+		if !valid {
+			return badRequest("allowed_to must be a list of addresses, each 0x and 40 hex characters")
+		}
+		rules.AllowedTo = addresses
+	}
+	if raw, given := req.Data["allowed_selectors"]; given {
+		selectors, valid := parseSelectors(raw)
+		if !valid {
+			return badRequest("allowed_selectors must map an address to a list of selectors, each 0x and 8 hex characters, or to [\"*\"] for any call, with each address given once")
+		}
+		rules.AllowedSelectors = selectors
+	}
+	// Checked on the result, so no request can leave a destination without its limit.
+	if !rules.selectorsMatchDestinations() {
+		return badRequest("allowed_selectors must have an entry for every address in allowed_to, and for no other: give both in one request")
+	}
+	for field, into := range map[string]*string{"max_value_wei": &rules.MaxValueWei, "max_fee_per_gas_wei": &rules.MaxFeePerGasWei} {
+		if raw, given := req.Data[field]; given {
+			amount, valid := decimal(raw)
+			if !valid {
+				return badRequest("%s must be a whole number of wei, as decimal digits", field)
+			}
+			*into = amount.String()
+		}
+	}
+	if raw, given := req.Data["max_gas"]; given {
+		gas, valid := decimal(raw)
+		if !valid || !gas.IsUint64() || gas.Sign() == 0 {
+			return badRequest("max_gas must be a whole number, 1 or more")
+		}
+		rules.MaxGas = gas.Uint64()
+	}
 	if err := store(ctx, req.Storage, name, record); err != nil {
 		return nil, err
 	}
-	return &logical.Response{Data: map[string]interface{}{
-		"name":             name,
-		"min_version":      record.MinVersion,
-		"deletion_allowed": record.DeletionAllowed,
-		"exportable":       record.Exportable,
-	}}, nil
+	return configOf(name, record), nil
 }
 
 // deleteKey removes a name and every version of it, only once deletion_allowed is set.
@@ -466,16 +573,9 @@ func (b *backend) signDigest(ctx context.Context, req *logical.Request, data *fr
 		return badRequest("digest is not valid hex")
 	}
 
-	raw, given := req.Data["version"]
-	if !given {
-		return badRequest("version is required: name the key version to sign with")
-	}
-	number, valid := wholeNumber(raw)
-	if !valid {
-		return badRequest("version must be a whole number")
-	}
-	if number < 1 {
-		return badRequest("version must be 1 or more")
+	number, reason := requestedVersion(req)
+	if reason != "" {
+		return badRequest("%s", reason)
 	}
 
 	b.lock.RLock()
@@ -487,24 +587,15 @@ func (b *backend) signDigest(ctx context.Context, req *logical.Request, data *fr
 	if record == nil {
 		return badRequest("key does not exist")
 	}
-	if number < record.MinVersion {
-		return badRequest("version %d is retired: min_version is %d", number, record.MinVersion)
+	// No rule can check a bare digest, so it is signed only for a key that allows it.
+	if !record.AllowRawDigest {
+		return badRequest("allow_raw_digest is off for this key: use sign-tx, or set allow_raw_digest in the key's config")
 	}
-	version, found := record.Versions[number]
-	if !found || number > record.LatestVersion {
-		return badRequest("version %d does not exist", number)
+	version, reason := record.liveVersion(number)
+	if reason != "" {
+		return badRequest("%s", reason)
 	}
-
-	keyBytes, err := hex.DecodeString(version.PrivateKey)
-	if err != nil || len(keyBytes) != 32 {
-		clear(keyBytes)
-		return nil, errors.New("stored key is malformed")
-	}
-	priv := secp256k1.PrivKeyFromBytes(keyBytes)
-	clear(keyBytes)
-	defer priv.Zero()
-
-	signature, err := sign(priv, digest)
+	signature, err := version.sign(digest)
 	if err != nil {
 		return nil, err
 	}
@@ -512,6 +603,105 @@ func (b *backend) signDigest(ctx context.Context, req *logical.Request, data *fr
 		"signature": "0x" + hex.EncodeToString(signature),
 		"version":   number,
 		"address":   version.Address,
+	}}, nil
+}
+
+// requestedVersion reads the version a signing request names. There is no default.
+func requestedVersion(req *logical.Request) (int, string) {
+	raw, given := req.Data["version"]
+	if !given {
+		return 0, "version is required: name the key version to sign with"
+	}
+	number, valid := wholeNumber(raw)
+	if !valid {
+		return 0, "version must be a whole number"
+	}
+	if number < 1 {
+		return 0, "version must be 1 or more"
+	}
+	return number, ""
+}
+
+// liveVersion returns a version that may sign, or the reason it may not.
+func (r *keyRecord) liveVersion(number int) (*keyVersion, string) {
+	if number < r.MinVersion {
+		return nil, fmt.Sprintf("version %d is retired: min_version is %d", number, r.MinVersion)
+	}
+	version, found := r.Versions[number]
+	if !found || number > r.LatestVersion {
+		return nil, fmt.Sprintf("version %d does not exist", number)
+	}
+	return version, ""
+}
+
+func (v *keyVersion) sign(digest []byte) ([]byte, error) {
+	keyBytes, err := hex.DecodeString(v.PrivateKey)
+	if err != nil || len(keyBytes) != 32 {
+		clear(keyBytes)
+		return nil, errors.New("stored key is malformed")
+	}
+	priv := secp256k1.PrivKeyFromBytes(keyBytes)
+	clear(keyBytes)
+	defer priv.Zero()
+	return sign(priv, digest)
+}
+
+// signTx signs an unsigned EIP-1559 transaction, only if the key's rules allow it.
+func (b *backend) signTx(ctx context.Context, req *logical.Request, data *framework.FieldData) (*logical.Response, error) {
+	name := data.Get("name").(string)
+	if err := checkName(name); err != nil {
+		return badRequest("%s", err.Error())
+	}
+	if field, found := unknownField(req, "transaction", "version"); found {
+		return badRequest("unexpected field %q", field)
+	}
+	txHex, _ := req.Data["transaction"].(string)
+	if !txPattern.MatchString(txHex) {
+		return badRequest("transaction must be the unsigned transaction as 0x-prefixed hex")
+	}
+	// Nodes refuse a larger transaction, so a signature over one is of no use to the caller.
+	if len(txHex) > 2+2*maxTxBytes {
+		return badRequest("transaction size: a transaction over %d bytes is refused", maxTxBytes)
+	}
+	raw, err := hex.DecodeString(txHex[2:])
+	if err != nil {
+		return badRequest("transaction is not valid hex")
+	}
+	tx, reason := decodeUnsignedTx(raw)
+	if reason != "" {
+		return badRequest("%s", reason)
+	}
+	number, reason := requestedVersion(req)
+	if reason != "" {
+		return badRequest("%s", reason)
+	}
+
+	b.lock.RLock()
+	defer b.lock.RUnlock()
+	record, err := load(ctx, req.Storage, name)
+	if err != nil {
+		return nil, err
+	}
+	if record == nil {
+		return badRequest("key does not exist")
+	}
+	version, reason := record.liveVersion(number)
+	if reason != "" {
+		return badRequest("%s", reason)
+	}
+	if reason := record.Rules.refusal(tx); reason != "" {
+		return badRequest("%s", reason)
+	}
+	signature, err := version.sign(txHash(raw))
+	if err != nil {
+		return nil, err
+	}
+	return &logical.Response{Data: map[string]interface{}{
+		"r":        "0x" + hex.EncodeToString(signature[:32]),
+		"s":        "0x" + hex.EncodeToString(signature[32:64]),
+		"y_parity": int(signature[64]),
+		"version":  number,
+		"address":  version.Address,
 	}}, nil
 }
 

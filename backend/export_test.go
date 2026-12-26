@@ -51,7 +51,7 @@ func setExportable(t *testing.T, b *backend, s logical.Storage, name string) {
 	t.Helper()
 	resp, err := config(t, b, s, name, map[string]interface{}{"exportable": true})
 	data := succeeded(t, "config exportable", resp, err)
-	exactFields(t, "config", data, "name", "min_version", "deletion_allowed", "exportable")
+	exactFields(t, "config", data, configAnswer...)
 	if data["exportable"] != true {
 		t.Fatalf("config answered exportable %v", data["exportable"])
 	}

@@ -73,6 +73,40 @@ Explore-Beyond-Innovations (Apache-2.0 §4(b) notice of modifications).
 - The live job exports a key, sends a transaction on Anvil signed locally with it, and
   checks the policies, the audit entries, and that no exported key is in any log.
 
+**Added: rules on what a key may sign (a new binary; signing a digest is now off by default):**
+- `POST keys/<name>/sign-tx` takes `{transaction, version}`: the unsigned EIP-1559
+  transaction as `0x` hex, as viem's `serializeTransaction` gives it. It answers
+  `{r, s, y_parity, version, address}`.
+- Rules in the key's config: `chain_ids`, `allowed_to`, `allowed_selectors` (per
+  destination), `max_value_wei`, `max_fee_per_gas_wei`, `max_gas`. A rule that is not set
+  refuses: a key signs nothing through `sign-tx` until every rule is set.
+- Every destination needs its own selector entry, and any call is the explicit entry
+  `["*"]`. A config request that would leave a destination without an entry is refused,
+  so changing one destination's list cannot lift the limit on another.
+- An address given twice in `allowed_selectors`, in two letter cases, is refused, so
+  `["*"]` under one spelling cannot widen the list under the other.
+- `chain_ids` takes exactly one chain id: a key signs for one chain, so a destination
+  allowed on one chain is not allowed on another.
+- A transaction over 128 KB is refused.
+- The recommended policy for turning export on now allows the `exportable` parameter
+  only, so that token cannot change the signing rules.
+- A refusal is a 400 that names the rule. Also refused: a contract deploy, an access
+  list, a signed transaction, and every type but EIP-1559 (type 2).
+- The decoder is strict: trailing bytes, a leading zero in a number and any other
+  non-canonical encoding are refused.
+- **`POST keys/<name>/sign` is now refused unless `allow_raw_digest` is set in the key's
+  config.** It is false by default, also for keys stored by an earlier build: after
+  installing this build, such a key signs digests again only once `allow_raw_digest` is
+  set, or the caller moves to `sign-tx`.
+- `GET keys/<name>/config` returns every setting, the rules included. The config answer
+  has every setting too. `GET keys/<name>` does not show the rules.
+- The stored record gains the rules and `allow_raw_digest`. No migration is needed. An
+  earlier build drops them on any write to a key, as it does `exportable`.
+- No new dependency: the decoder is the plugin's own code.
+- The live job sends transactions on Anvil signed through `sign-tx`, checks each refusal
+  and the sign-tx policy, and checks 200 random allowed transactions built with viem
+  against viem's own hash.
+
 **Added (no change to the plugin's behaviour or binary):**
 - CI on every pull request: unit tests, vulnerability scan, a build-twice hash comparison
   (`make repro`), and a live job that runs the built binary in OpenBao 2.7.4 and signs

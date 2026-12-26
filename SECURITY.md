@@ -65,15 +65,54 @@ Report vulnerabilities privately through the repository's security advisories ("
 - `min_version` only goes up. A version below it is refused by this API from then on,
   unless a raft snapshot taken before the change is restored. A restore brings back
   whatever the snapshot held: the old `min_version`, the old `deletion_allowed`, the old
-  `exportable`, and any key deleted since. So guard snapshots as you guard the keys, and
-  after a restore set `min_version` again, and set `exportable` again on every key the
-  audit log shows was exported.
+  `exportable`, the old signing rules, the old `allow_raw_digest`, and any key deleted
+  since. A destination removed since then is signed for again, and so is a bare digest if
+  `allow_raw_digest` was on then. So guard snapshots as you guard the keys. After a
+  restore, set `min_version`, the rules and `allow_raw_digest` again, and set
+  `exportable` again on every key the audit log shows was exported.
   Its key stays in the stored record until the whole key is deleted.
 - A key cannot be deleted until `deletion_allowed` is set through `keys/<name>/config`.
   Keep `config` and `delete` away from the signing service.
-- The plugin signs any 32-byte digest it is given. **Authorisation of *what* is signed is
-  the caller's job:** give the `sign` path only to a service that computes the digest itself
-  after its own policy check (e.g. the nautilus-mcp signer), never to end users.
+- **A key signs only what its rules allow.** `sign-tx` takes the unsigned EIP-1559
+  transaction, decodes it strictly, and refuses it unless the chain, the destination, the
+  selector, the value, the fee per gas and the gas limit all pass the key's rules. A rule
+  that is not set refuses, so a new key signs nothing until every rule is set on purpose.
+  A key signs for one chain: the destinations and caps are checked for that chain only,
+  because the same address can be a different contract on another chain. An address
+  that must act on two chains is two keys, each with its own rules.
+  Every destination has its own selector entry: a config request that would leave one
+  without an entry is refused, and "any call" has to be written out as `["*"]`. Contract
+  deploys, access lists, already signed transactions, transactions over 128 KB and every
+  other transaction type are refused. A stolen signing token can therefore only send
+  transactions to the listed contracts, within the caps.
+- **What the rules do not limit.**
+  - The caps are per transaction, and the plugin does not count transactions. The most a
+    stolen token can spend is (`max_gas` × `max_fee_per_gas_wei` + `max_value_wei`) for
+    each transaction it gets signed. On a rollup that charges an L1 data fee outside the
+    gas limit, that fee is on top and outside the caps.
+  - An OpenBao rate-limit quota on the `sign-tx` path slows this down but does not limit
+    a token: it is a rate, not a total, and it is counted per source address, so every
+    token from one address shares it and the same token from another address gets a
+    fresh allowance. Bind the signing token to the service's address
+    (`token_bound_cidrs`) so that a stolen token cannot be used from elsewhere, give it a
+    short TTL, keep the caps tight, and keep only working funds on the address.
+  - The rules do not look inside the call data beyond the selector, so the listed
+    contracts must be safe to call with any arguments from this key. With `["*"]` for a
+    destination, any call to it is signed.
+- The rules are changed through `config` only. The signing service does not get that
+  path, so a stolen signing token cannot loosen the rules. It can work them out, though:
+  a refusal names the rule that failed, so by trying transactions a caller learns each
+  list and cap. The named refusals stay because the service needs them.
+- In the audit log a refusal is a `sign-tx` entry with `error` set; the reason is there
+  only as an HMAC, as the transaction is. Alert on any such entry, because a working
+  service is never refused, and have the calling service report the reason it was given.
+  To have the log show what was signed, tune the mount with
+  `audit_non_hmac_request_keys=transaction`: a transaction is not secret.
+- **A bare digest is signed only when the key allows it.** `sign` signs any 32-byte digest,
+  which no rule can check, so it is refused for every key until `allow_raw_digest` is set
+  in its config. Leave it off for a key that holds funds. Where it is on, authorisation of
+  what is signed is the caller's job: give the `sign` path only to a service that computes
+  the digest itself after its own check, never to end users.
 - Residual risk: while OpenBao is unsealed, the key is in its process memory during
   signing. An attacker with root on the OpenBao host can read it. An HSM removes this risk;
   this plugin does not.
@@ -83,14 +122,15 @@ Report vulnerabilities privately through the repository's security advisories ("
 Signing service (the relayer), one key:
 
 ```hcl
-path "secp/keys/<name>/sign" { capabilities = ["update"] }
-path "secp/keys/<name>"      { capabilities = ["read"] }
+path "secp/keys/<name>/sign-tx" { capabilities = ["update"] }
+path "secp/keys/<name>"         { capabilities = ["read"] }
 ```
 
-This token can sign with that key and read its addresses. It cannot create, rotate,
-configure, delete, list or export keys, and it cannot use another key. Do not use a `*` in
-the signing service's paths: `secp/keys/*` would also match `rotate`, `config` and
-`import`, and `config` can turn export on.
+This token can sign transactions that the key's rules allow and read its addresses. It
+cannot create, rotate, configure, delete, list or export keys, read or change the rules,
+or sign a bare digest, and it cannot use another key. Do not use a `*` in
+the signing service's paths: `secp/keys/*` would also match `rotate`, `config`,
+`import` and `sign`, and `config` can turn export on and loosen the rules.
 
 Key ceremony (administrators, short-lived token), per key:
 
@@ -102,14 +142,15 @@ path "secp/keys/<name>" {
 }
 path "secp/keys/<name>/rotate" { capabilities = ["update"] }
 path "secp/keys/<name>/config" {
-  capabilities      = ["update"]
+  capabilities      = ["read", "update"]
   denied_parameters = { "exportable" = [] }
 }
 ```
 
 `denied_parameters` makes OpenBao refuse (403) any create or config request that carries
-`exportable`, whatever its value. So this token can make a key and change its other
-settings, and it cannot make any key exportable.
+`exportable`, whatever its value. So this token can make a key, set its rules and change
+its other settings, and it cannot make any key exportable. Whoever holds `config` sets
+what the key may sign: it is as sensitive as the key.
 
 Add `delete` on `secp/keys/<name>` only for the session that retires a key.
 
@@ -125,8 +166,14 @@ The signing service never gets either line.
 Turning export on (a separate, short-lived token, for the rare session that needs it):
 
 ```hcl
-path "secp/keys/<name>/config" { capabilities = ["update"] }
+path "secp/keys/<name>/config" {
+  capabilities       = ["update"]
+  allowed_parameters = { "exportable" = [] }
+}
 ```
+
+`allowed_parameters` lets this token send `exportable` and nothing else, so it cannot
+change the signing rules or turn bare-digest signing on.
 
 Exporting a key (another separate, short-lived token), one line per version:
 
